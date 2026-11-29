@@ -19,7 +19,7 @@ type dialectSpec struct {
 func init() {
 	specs := []dialectSpec{
 		{"", "Dialect", "", nil, dialectSettings_base, tokenizerSettings_base, parserSettings_base, generatorSettings_base},
-		{"athena", "Athena", "", nil, dialectSettings_athena, tokenizerSettings_athena, parserSettings_athena, generatorSettings_athena},
+		{"athena", "Athena", "trino", []string{"trino", "presto"}, dialectSettings_athena, tokenizerSettings_athena, parserSettings_athena, generatorSettings_athena},
 		{"bigquery", "BigQuery", "", nil, dialectSettings_bigquery, tokenizerSettings_bigquery, parserSettings_bigquery, generatorSettings_bigquery},
 		{"clickhouse", "ClickHouse", "", nil, dialectSettings_clickhouse, tokenizerSettings_clickhouse, parserSettings_clickhouse, generatorSettings_clickhouse},
 		{"hive", "Hive", "", nil, dialectSettings_hive, tokenizerSettings_hive, parserSettings_hive, generatorSettings_hive},

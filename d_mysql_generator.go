@@ -23,7 +23,13 @@ func mysqlFormatTimeArg(g *Generator, e *Expr) any {
 // mysqlDateTruncSQL mirrors _date_trunc_sql.
 func mysqlDateTruncSQL(g *Generator, e *Expr) string {
 	expr := g.sqlKey(e, "this")
-	unit := pyUpper(e.Text("unit"))
+	unitExpr := e.ArgE("unit")
+	var unit string
+	if unitExpr.IsA(KWeekStart) {
+		unit = pyUpper(g.weekstartName(unitExpr))
+	} else {
+		unit = pyUpper(e.Text("unit"))
+	}
 
 	var concat, dateFormat string
 	switch unit {
@@ -146,6 +152,8 @@ func customizeMySQLGenerator(d *Dialect) {
 	G.AFTER_HAVING_MODIFIER_TRANSFORMS_KEYS = keys
 
 	T := G.TRANSFORMS
+	delete(T, KArrayContainsAll)
+	delete(T, KArrayContainedBy)
 	T[KArrayAgg] = renameFunc("GROUP_CONCAT")
 	T[KBitwiseAndAgg] = renameFunc("BIT_AND")
 	T[KBitwiseOrAgg] = renameFunc("BIT_OR")
@@ -157,13 +165,13 @@ func customizeMySQLGenerator(d *Dialect) {
 	T[KDateDiff] = mysqlRemoveTsOrDsToDate(func(g *Generator, e *Expr) string {
 		return g.fn("DATEDIFF", e.Arg("this"), e.Arg("expression"))
 	}, "this", "expression")
-	T[KDateAdd] = mysqlRemoveTsOrDsToDate(mysqlDateAddSQL("ADD"))
+	T[KDateAdd] = mysqlDateAddSQL("ADD")
 	T[KDateStrToDate] = datestrtodateSQL
-	T[KDateSub] = mysqlRemoveTsOrDsToDate(mysqlDateAddSQL("SUB"))
+	T[KDateSub] = mysqlDateAddSQL("SUB")
 	T[KDateTrunc] = mysqlDateTruncSQL
 	T[KDay] = mysqlRemoveTsOrDsToDate(nil)
 	T[KDayOfMonth] = mysqlRemoveTsOrDsToDate(renameFunc("DAYOFMONTH"))
-	T[KDayOfWeek] = mysqlRemoveTsOrDsToDate(renameFunc("DAYOFWEEK"))
+	T[KDayOfWeek] = mysqlRemoveTsOrDsToDate(func(g *Generator, e *Expr) string { return g.dayofweekSQL(e) })
 	T[KDayOfYear] = mysqlRemoveTsOrDsToDate(renameFunc("DAYOFYEAR"))
 	T[KGroupConcat] = func(g *Generator, e *Expr) string {
 		sep := g.sqlKey(e, "separator")
@@ -173,6 +181,7 @@ func customizeMySQLGenerator(d *Dialect) {
 		return "GROUP_CONCAT(" + g.sqlKey(e, "this") + " SEPARATOR " + sep + ")"
 	}
 	T[KILike] = noIlikeSQL
+	T[KIf] = ifSQL("IF", "NULL")
 	T[KJSONExtractScalar] = arrowJSONExtractSQL
 	T[KLength] = lengthOrCharLengthSQL
 	T[KLogicalOr] = renameFunc("MAX")
@@ -191,6 +200,7 @@ func customizeMySQLGenerator(d *Dialect) {
 		transformEliminateFullOuterJoin,
 		transformUnnestGenerateDateArrayUsingRecursiveCte,
 	}, nil)
+	T[KStddev] = renameFunc("STDDEV_SAMP")
 	T[KStrPosition] = func(g *Generator, e *Expr) string {
 		return strpositionSQL(g, e, "LOCATE", true, false, true)
 	}
@@ -213,7 +223,13 @@ func customizeMySQLGenerator(d *Dialect) {
 		return g.fn("DATE_FORMAT", e.Arg("this"), mysqlFormatTimeArg(g, e))
 	})
 	T[KTrim] = func(g *Generator, e *Expr) string { return trimSQL(g, e, "") }
-	T[KTrunc] = renameFunc("TRUNCATE")
+	T[KTrunc] = func(g *Generator, e *Expr) string {
+		decimals := e.ArgE("decimals")
+		if decimals == nil {
+			decimals = LiteralInt(0)
+		}
+		return g.fn("TRUNCATE", e.Arg("this"), decimals)
+	}
 	T[KTryCast] = noTrycastSQL
 	T[KTsOrDsAdd] = mysqlDateAddSQL("ADD")
 	T[KTsOrDsDiff] = func(g *Generator, e *Expr) string {
@@ -224,6 +240,7 @@ func customizeMySQLGenerator(d *Dialect) {
 		return "ORD(CONVERT(" + g.sql(e.Arg("this")) + " USING utf32))"
 	}
 	T[KUnixToTime] = mysqlUnixToTimeSQL
+	T[KVariancePop] = renameFunc("VAR_POP")
 	T[KWeek] = mysqlRemoveTsOrDsToDate(nil)
 	T[KWeekOfYear] = mysqlRemoveTsOrDsToDate(renameFunc("WEEKOFYEAR"))
 	T[KYear] = mysqlRemoveTsOrDsToDate(nil)
@@ -248,6 +265,7 @@ func customizeMySQLGenerator(d *Dialect) {
 	G.h.partitionrangeSQL = mysqlPartitionrangeSQL
 
 	// Dialect-only <key>_sql methods
+	G.methods[KIntDiv] = mysqlIntdivSQL
 	G.methods[KMakeInterval] = mysqlMakeintervalSQL
 	G.methods[KArray] = mysqlArraySQL
 	G.methods[KArrayContainsAll] = mysqlArraycontainsallSQL
@@ -355,6 +373,19 @@ func mysqlArraycontainedbySQL(g *Generator, e *Expr) string {
 	return g.functionFallbackSQL(e)
 }
 
+// mysqlIntdivSQL mirrors MySQLGenerator.intdiv_sql.
+func mysqlIntdivSQL(g *Generator, e *Expr) string {
+	this := g.sql(genEWrap(e.This(), KBinary))
+	divisor := g.sql(genEWrap(e.Expression(), KBinary))
+	sql := this + " " + g.maybeComment("DIV", e) + " " + divisor
+
+	parent := e.Parent()
+	if parent.IsA(KNeg, KBitwiseNot) || (parent.IsA(KMul, KDiv, KIntDiv, KMod) && parent.Expression() == e) {
+		return "(" + sql + ")"
+	}
+	return sql
+}
+
 // mysqlDpipeSQL mirrors MySQLGenerator.dpipe_sql.
 func mysqlDpipeSQL(g *Generator, e *Expr) string {
 	parts := e.Flatten(true)
@@ -428,6 +459,15 @@ func mysqlShowSQL(g *Generator, e *Expr) string {
 	}
 
 	target := g.sqlKey(e, "target")
+	var db string
+	if strings.HasPrefix(name, "CREATE") {
+		if dbID := g.sqlKey(e, "db"); dbID != "" {
+			target = dbID + "." + target
+		}
+	} else {
+		db = mysqlPrefixedSQL(g, "FROM", e, "db")
+	}
+
 	if target != "" {
 		target = " " + target
 	}
@@ -445,8 +485,6 @@ func mysqlShowSQL(g *Generator, e *Expr) string {
 			target = " ON TABLE" + target
 		}
 	}
-
-	db := mysqlPrefixedSQL(g, "FROM", e, "db")
 
 	like := mysqlPrefixedSQL(g, "LIKE", e, "like")
 	where := g.sqlKey(e, "where")
@@ -509,8 +547,13 @@ func mysqlAltercolumnSQL(g *Generator, e *Expr) string {
 		return g.baseAltercolumnSQL(e)
 	}
 
+	if e.ArgB("exists") {
+		g.unsupported("ALTER COLUMN IF EXISTS is not supported by this dialect")
+	}
+
 	this := g.sqlKey(e, "this")
-	return "MODIFY COLUMN " + this + " " + dtype
+	nullConstraint := g.alterColumnNullConstraintSQL(e)
+	return "MODIFY COLUMN " + this + " " + dtype + nullConstraint
 }
 
 // mysqlPrefixedSQL mirrors MySQLGenerator._prefixed_sql.
@@ -539,6 +582,9 @@ func mysqlOldstyleLimitSQL(g *Generator, e *Expr) string {
 // mysqlTimestamptruncSQL mirrors MySQLGenerator.timestamptrunc_sql.
 func mysqlTimestamptruncSQL(g *Generator, e *Expr) string {
 	unit := e.Arg("unit")
+	if uExpr, ok := unit.(*Expr); ok && uExpr.IsA(KWeekStart) {
+		unit = VarExpr(g.weekstartName(uExpr))
+	}
 
 	// Pick an old-enough date to avoid negative timestamp diffs
 	startTS := "'0000-01-01 00:00:00'"

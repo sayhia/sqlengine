@@ -159,8 +159,10 @@ func QualifyTables(expression *Expr, db, catalog string, onQualify func(table *E
 				var functionColumns []any
 				if tableThis.IsA(KFunc) {
 					if tableAlias == nil {
-						if c, ok := dialect.S.DEFAULT_FUNCTIONS_COLUMN_NAMES[tableThis.Kind()]; ok {
-							functionColumns = []any{c}
+						if cols, ok := dialect.S.DEFAULT_FUNCTIONS_COLUMN_NAMES[tableThis.Kind()]; ok {
+							for _, c := range cols {
+								functionColumns = append(functionColumns, c)
+							}
 						}
 					} else if columns := tableAlias.ArgL("columns"); len(columns) > 0 {
 						for _, c := range columns {

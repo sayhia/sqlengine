@@ -58,6 +58,7 @@ func baseGeneratorTransforms() map[Kind]GenFunc {
 		KAssumeColumnConstraint: func(g *Generator, e *Expr) string { return "ASSUME (" + this(g, e) + ")" },
 		KAutoRefreshProperty:    func(g *Generator, e *Expr) string { return "AUTO REFRESH " + this(g, e) },
 		KBackupProperty:         func(g *Generator, e *Expr) string { return "BACKUP " + this(g, e) },
+		KBinaryColumnConstraint: func(g *Generator, e *Expr) string { return "BINARY" },
 		KCaseSpecificColumnConstraint: func(g *Generator, e *Expr) string {
 			not := ""
 			if e.ArgB("not_") {
@@ -85,6 +86,7 @@ func baseGeneratorTransforms() map[Kind]GenFunc {
 			return g.fn("CONVERT", e.Arg("this"), e.Arg("dest"), e.Arg("source"))
 		},
 		KCopyGrantsProperty: func(g *Generator, e *Expr) string { return "COPY GRANTS" },
+		KCopyTagsProperty:   func(g *Generator, e *Expr) string { return "COPY TAGS" },
 		KCredentialsProperty: func(g *Generator, e *Expr) string {
 			return "CREDENTIALS=(" + g.expressions(e, exprsOpts{key: "expressions", sep: strp2(" ")}) + ")"
 		},
@@ -122,9 +124,10 @@ func baseGeneratorTransforms() map[Kind]GenFunc {
 		KFloor:             func(g *Generator, e *Expr) string { return g.ceilFloor(e) },
 		KGet:               func(g *Generator, e *Expr) string { return g.getPutSQL(e) },
 		KGlobalProperty:    func(g *Generator, e *Expr) string { return "GLOBAL" },
-		KHeapProperty:      func(g *Generator, e *Expr) string { return "HEAP" },
-		KHybridProperty:    func(g *Generator, e *Expr) string { return "HYBRID" },
-		KIcebergProperty:   func(g *Generator, e *Expr) string { return "ICEBERG" },
+		KHeapProperty:         func(g *Generator, e *Expr) string { return "HEAP" },
+		KHybridProperty:       func(g *Generator, e *Expr) string { return "HYBRID" },
+		KIcebergProperty:      func(g *Generator, e *Expr) string { return "ICEBERG" },
+		KIgnoreGrantsProperty: func(g *Generator, e *Expr) string { return "IGNORE GRANTS" },
 		KInheritsProperty: func(g *Generator, e *Expr) string {
 			return "INHERITS (" + g.expressions(e, exprsOpts{flat: true}) + ")"
 		},
@@ -139,6 +142,7 @@ func baseGeneratorTransforms() map[Kind]GenFunc {
 		},
 		KJSONBContainsAnyTopKeys: func(g *Generator, e *Expr) string { return g.binary(e, "?|") },
 		KJSONBContainsAllTopKeys: func(g *Generator, e *Expr) string { return g.binary(e, "?&") },
+		KJSONBContainsTopKey:     func(g *Generator, e *Expr) string { return g.binary(e, "?") },
 		KJSONBDeleteAtPath:       func(g *Generator, e *Expr) string { return g.binary(e, "#-") },
 		KJSONBPathExists:         func(g *Generator, e *Expr) string { return g.binary(e, "@?") },
 		KJSONObject:              func(g *Generator, e *Expr) string { return g.jsonobjectSQL(e, "") },
@@ -255,7 +259,8 @@ func baseGeneratorTransforms() map[Kind]GenFunc {
 		KWithOperator: func(g *Generator, e *Expr) string {
 			return this(g, e) + " WITH " + g.sqlKey(e, "op")
 		},
-		KForceProperty: func(g *Generator, e *Expr) string { return "FORCE" },
+		KWithoutRowidProperty: func(g *Generator, e *Expr) string { return "WITHOUT ROWID" },
+		KForceProperty:        func(g *Generator, e *Expr) string { return "FORCE" },
 	} {
 		t[k] = f
 	}

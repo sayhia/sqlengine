@@ -1,6 +1,9 @@
 package sqlengine
 
 import (
+	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -22,23 +25,25 @@ func bigqueryBuildDate(args []*Expr, _ *Dialect) *Expr {
 	return FromArgList(exprType, args)
 }
 
+func bigqueryNormalizeBareWeek(e *Expr) *Expr {
+	// In BigQuery, a bare WEEK date part is equivalent to WEEK(SUNDAY)
+	unit := e.ArgE("unit")
+	if unit != nil && unit.IsA(KLiteral, KVar) && pyUpper(unit.Name()) == "WEEK" {
+		e.Set("unit", New(KWeekStart, "this", VarExpr("SUNDAY")))
+	}
+	return e
+}
+
 // build_date_diff.
 func bigqueryBuildDateDiff(exprType Kind) FuncBuilder {
 	return func(args []*Expr, _ *Dialect) *Expr {
-		expr := New(
+		return bigqueryNormalizeBareWeek(New(
 			exprType,
 			"this", seqGet(args, 0),
 			"expression", seqGet(args, 1),
 			"unit", seqGet(args, 2),
 			"date_part_boundary", true,
-		)
-
-		unit := expr.ArgE("unit")
-		if unit.IsA(KVar) && pyUpper(unit.Name()) == "WEEK" {
-			expr.Set("unit", New(KWeekStart, "this", VarExpr("SUNDAY")))
-		}
-
-		return expr
+		))
 	}
 }
 
@@ -129,12 +134,8 @@ func bigqueryBuildParseDatetime(args []*Expr, d *Dialect) *Expr {
 // _build_regexp_extract. defaultGroup nil means None.
 func bigqueryBuildRegexpExtract(exprType Kind, defaultGroup func() *Expr /*=None*/) FuncBuilder {
 	return func(args []*Expr, d *Dialect) *Expr {
-		// group = re.compile(args[1].name).groups == 1 (False on re.error)
-		n, ok := bigqueryPyRegexGroups(args[1].Name())
-		group := ok && n == 1
-
 		var groupArg *Expr
-		if group {
+		if regexpCaptureGroupCount(seqGet(args, 1)) == 1 {
 			groupArg = LiteralInt(1)
 		} else if defaultGroup != nil {
 			groupArg = defaultGroup()
@@ -148,7 +149,11 @@ func bigqueryBuildRegexpExtract(exprType Kind, defaultGroup func() *Expr /*=None
 			"group", groupArg,
 		}
 		if exprType == KRegexpExtract {
-			kv = append(kv, "null_if_pos_overflow", d.S.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL)
+			kv = append(kv,
+				"null_if_pos_overflow", d.S.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+				"null_if_no_match", d.S.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+				"empty_if_group_missing", d.S.REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY,
+			)
 		}
 		return New(exprType, kv...)
 	}
@@ -486,6 +491,10 @@ func bigqueryNoKwargs(fn func(p *Parser) any) propertyParseFn {
 func customizeBigQueryParser(d *Dialect) {
 	P := d.P
 
+	P.EXTRACT_FUNCTIONS = map[string]func([]*Expr) *Expr{
+		"DAYOFWEEK": func(args []*Expr) *Expr { return FromArgList(KDayOfWeek, args) },
+	}
+
 	// FUNCTIONS
 	delete(P.FUNCTIONS, "SEARCH")
 	P.FUNCTIONS["APPROX_TOP_COUNT"] = fromArgList(KApproxTopK)
@@ -500,17 +509,20 @@ func customizeBigQueryParser(d *Dialect) {
 	P.FUNCTIONS["DATE_DIFF"] = bigqueryBuildDateDiff(KDateDiff)
 	P.FUNCTIONS["DATE_SUB"] = buildDateDeltaWithInterval(KDateSub, "")
 	P.FUNCTIONS["DATE_TRUNC"] = func(args []*Expr, _ *Dialect) *Expr {
-		return New(
+		return bigqueryNormalizeBareWeek(New(
 			KDateTrunc,
 			"unit", seqGet(args, 1),
 			"this", seqGet(args, 0),
 			"zone", seqGet(args, 2),
-		)
+		))
 	}
 	P.FUNCTIONS["DATETIME"] = bigqueryBuildDatetime
 	P.FUNCTIONS["DATETIME_ADD"] = buildDateDeltaWithInterval(KDatetimeAdd, "")
 	P.FUNCTIONS["DATETIME_DIFF"] = bigqueryBuildDateDiff(KDatetimeDiff)
 	P.FUNCTIONS["DATETIME_SUB"] = buildDateDeltaWithInterval(KDatetimeSub, "")
+	P.FUNCTIONS["DATETIME_TRUNC"] = func(args []*Expr, _ *Dialect) *Expr {
+		return bigqueryNormalizeBareWeek(FromArgList(KDatetimeTrunc, args))
+	}
 	P.FUNCTIONS["DIV"] = binaryFromFunction(KIntDiv)
 	P.FUNCTIONS["EDIT_DISTANCE"] = bigqueryBuildLevenshtein
 	P.FUNCTIONS["EMBED"] = fromArgList(KAIEmbed)
@@ -526,6 +538,9 @@ func customizeBigQueryParser(d *Dialect) {
 	P.FUNCTIONS["JSON_STRIP_NULLS"] = bigqueryBuildJSONStripNulls
 	P.FUNCTIONS["JSON_VALUE"] = bigqueryBuildExtractJSONWithDefaultPath(KJSONExtractScalar)
 	P.FUNCTIONS["JSON_VALUE_ARRAY"] = bigqueryBuildExtractJSONWithDefaultPath(KJSONValueArray)
+	P.FUNCTIONS["LAST_DAY"] = func(args []*Expr, _ *Dialect) *Expr {
+		return bigqueryNormalizeBareWeek(FromArgList(KLastDay, args))
+	}
 	P.FUNCTIONS["LENGTH"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KLength, "this", seqGet(args, 0), "binary", true)
 	}
@@ -567,6 +582,15 @@ func customizeBigQueryParser(d *Dialect) {
 	P.FUNCTIONS["TIME_SUB"] = buildDateDeltaWithInterval(KTimeSub, "")
 	P.FUNCTIONS["TIMESTAMP"] = bigqueryBuildTimestamp
 	P.FUNCTIONS["TIMESTAMP_ADD"] = buildDateDeltaWithInterval(KTimestampAdd, "")
+	P.FUNCTIONS["TIMESTAMP_DIFF"] = func(args []*Expr, _ *Dialect) *Expr {
+		return bigqueryNormalizeBareWeek(New(
+			KTimestampDiff,
+			"this", seqGet(args, 0),
+			"expression", seqGet(args, 1),
+			"unit", seqGet(args, 2),
+			"boundary_for_date", true,
+		))
+	}
 	P.FUNCTIONS["TIMESTAMP_SUB"] = buildDateDeltaWithInterval(KTimestampSub, "")
 	P.FUNCTIONS["TIMESTAMP_MICROS"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KUnixToTime, "this", seqGet(args, 0), "scale", LiteralInt(6)) // UnixToTime.MICROS
@@ -576,6 +600,9 @@ func customizeBigQueryParser(d *Dialect) {
 	}
 	P.FUNCTIONS["TIMESTAMP_SECONDS"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KUnixToTime, "this", seqGet(args, 0))
+	}
+	P.FUNCTIONS["TIMESTAMP_TRUNC"] = func(args []*Expr, _ *Dialect) *Expr {
+		return bigqueryNormalizeBareWeek(FromArgList(KTimestampTrunc, args))
 	}
 	P.FUNCTIONS["TO_JSON"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KJSONFormat, "this", seqGet(args, 0), "options", seqGet(args, 1), "to_json", true)
@@ -614,9 +641,6 @@ func customizeBigQueryParser(d *Dialect) {
 	P.FUNCTION_PARSERS["FORECAST"] = func(p *Parser) *Expr { return bigqueryParseForecast(p) }
 
 	// PROPERTY_PARSERS
-	P.PROPERTY_PARSERS["NOT DETERMINISTIC"] = bigqueryNoKwargs(func(p *Parser) any {
-		return anyExpr(p.expression(New(KStabilityProperty, "this", LiteralString("VOLATILE"))))
-	})
 	P.PROPERTY_PARSERS["OPTIONS"] = bigqueryNoKwargs(func(p *Parser) any { return p.parseWithProperty() })
 
 	// CONSTRAINT_PARSERS
@@ -632,9 +656,9 @@ func customizeBigQueryParser(d *Dialect) {
 	P.STATEMENT_PARSERS[TK_END] = func(p *Parser) *Expr { return p.parseAsCommand(p.prev) }
 	P.STATEMENT_PARSERS[TK_FOR] = func(p *Parser) *Expr { return bigqueryParseForIn(p) }
 	P.STATEMENT_PARSERS[TK_EXPORT] = func(p *Parser) *Expr { return bigqueryParseExportData(p) }
-	P.STATEMENT_PARSERS[TK_DECLARE] = func(p *Parser) *Expr { return p.parseDeclare() }
 
 	// Method overrides
+	P.h.pivotColumnValueName = bigqueryPivotColumnValueName
 	P.h.parseTablePart = bigqueryParseTablePart
 	P.h.parseTableParts = bigqueryParseTableParts
 	P.h.parseColumn = bigqueryParseColumn
@@ -642,7 +666,31 @@ func customizeBigQueryParser(d *Dialect) {
 	P.h.parseJsonObject = bigqueryParseJsonObject
 	P.h.parseBracket = bigqueryParseBracket
 	P.h.parseUnnest = bigqueryParseUnnest
+	P.h.parseLambda = bigqueryParseLambda
 	P.h.parseColumnOps = bigqueryParseColumnOps
+}
+
+var bigqueryPivotDateRE = regexp.MustCompile(`^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})$`)
+
+func bigqueryPivotColumnValueName(p *Parser, field *Expr, hasPrefix bool) string {
+	value := field.Unnest()
+	if value != nil && value.Kind() == KCast && dhIsType(value, DT_DATE) && value.This().IsString() {
+		// Add leading 0s to month and day in YYYY-M-D date strings
+		var name string
+		if m := bigqueryPivotDateRE.FindStringSubmatch(value.Name()); m != nil {
+			year, _ := strconv.Atoi(m[1])
+			month, _ := strconv.Atoi(m[2])
+			day, _ := strconv.Atoi(m[3])
+			name = fmt.Sprintf("%d_%02d_%02d", year, month, day)
+		} else {
+			name = strings.ReplaceAll(value.Name(), "-", "_")
+		}
+		if hasPrefix {
+			return name
+		}
+		return "_" + name
+	}
+	return p.basePivotColumnValueName(field, hasPrefix)
 }
 
 // _parse_for_in.
@@ -787,6 +835,7 @@ func bigqueryParseTableParts(p *Parser, schema bool, isDbReference bool, wildcar
 		table.Set("this", newThis)
 		table.Set("db", seqGet(tableParts, -3))
 		table.Set("catalog", seqGet(tableParts, -4))
+		table.Meta()["quoted_table"] = true
 	}
 
 	return table
@@ -941,18 +990,28 @@ func bigqueryParseMakeInterval(p *Parser) *Expr {
 	return expr
 }
 
+// _parse_lambda.
+func bigqueryParseLambda(p *Parser, alias bool) *Expr {
+	start := p.curr
+	arg := p.baseParseLambda(alias)
+	// TABLE can also name a column, as in f(table + 1) or f(table IS NULL).
+	if start.Type == TK_TABLE && p.prev == start && p.s.ID_VAR_TOKENS.Has(p.curr.Type) {
+		return p.parseTableArgument(start)
+	}
+	return arg
+}
+
 // _parse_ml. kwargs are extra constructor keyword arguments.
 func bigqueryParseML(p *Parser, exprType Kind, kwargs ...any) *Expr {
 	p.matchTextSeq("MODEL")
 	this := p.parseTable(false, false, nil, false, false, false, false)
 
 	p.match(TK_COMMA)
-	p.matchTextSeq("TABLE")
 
 	// Certain functions like ML.FORECAST require a STRUCT argument but not a TABLE/SELECT one
 	var expression *Expr
 	if !p.matchNoAdvance(TK_STRUCT) {
-		expression = p.parseTable(false, false, nil, false, false, false, false)
+		expression = p.parseTableArgument(nil)
 	}
 
 	p.match(TK_COMMA)
@@ -970,10 +1029,8 @@ func bigqueryParseGenerate(p *Parser, exprType Kind, kwargs ...any) *Expr {
 	p.match(TK_COMMA)
 
 	var expression *Expr
-	if p.matchTextSeq("TABLE") {
-		expression = p.parseTable(false, false, nil, false, false, false, false)
-	} else if p.matchNoAdvance(TK_L_PAREN) {
-		expression = p.parseTable(false, false, nil, false, false, false, false)
+	if p.curr.Type == TK_TABLE || p.curr.Type == TK_L_PAREN {
+		expression = p.parseTableArgument(nil)
 	} else {
 		expression = p.parseBitwise()
 	}
@@ -1021,8 +1078,7 @@ func bigqueryParseForecast(p *Parser) *Expr {
 
 	// AI.FORECAST is a TVF, where the first argument is either TABLE <table>
 	// or a parenthesized query statement, followed by named arguments.
-	p.match(TK_TABLE)
-	this := p.parseTable(false, false, nil, false, false, false, false)
+	this := p.parseTableArgument(nil)
 	if this == nil {
 		p.raiseError("Expected table or query statement", nil)
 	}
@@ -1051,8 +1107,7 @@ func bigqueryPyStrExpr(e *Expr) string {
 
 // _parse_features_at_time.
 func bigqueryParseFeaturesAtTime(p *Parser) *Expr {
-	p.match(TK_TABLE)
-	this := p.parseTable(false, false, nil, false, false, false, false)
+	this := p.parseTableArgument(nil)
 
 	expr := p.expression(New(KFeaturesAtTime, "this", this))
 
@@ -1071,16 +1126,14 @@ func bigqueryParseFeaturesAtTime(p *Parser) *Expr {
 
 // _parse_vector_search.
 func bigqueryParseVectorSearch(p *Parser) *Expr {
-	p.match(TK_TABLE)
-	baseTable := p.parseTable(false, false, nil, false, false, false, false)
+	baseTable := p.parseTableArgument(nil)
 
 	p.match(TK_COMMA)
 
 	columnToSearch := p.parseBitwise()
 	p.match(TK_COMMA)
 
-	p.match(TK_TABLE)
-	queryTable := p.parseTable(false, false, nil, false, false, false, false)
+	queryTable := p.parseTableArgument(nil)
 
 	expr := p.expression(New(
 		KVectorSearch,

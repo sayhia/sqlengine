@@ -4,10 +4,18 @@ package sqlengine
 
 import "fmt"
 
-// slice_sql (generator.py L5679).
+// slice_sql (generator.py L6250).
 func (g *Generator) sliceSQL(expression *Expr) string {
+	if _, ok := g.d.T._IDENTIFIERS["["]; ok {
+		g.unsupported("Slices are not supported")
+	}
+
 	step := g.sqlKey(expression, "step")
 	end := g.sql(expression.Arg("expression"))
+	if end == "" && step != "" {
+		// An omitted end is written as `-` before a step, since `::` is the cast operator
+		end = "-"
+	}
 	begin := g.sql(expression.Arg("this"))
 
 	sql := end
@@ -177,8 +185,74 @@ func (g *Generator) unixsecondsSQL(expression *Expr) string {
 	)
 }
 
-// arraysize_sql (generator.py L5810).
-func (g *Generator) arraysizeSQL(expression *Expr) string {
+// timeslice_sql (generator.py L6240).
+func (g *Generator) timesliceSQL(expression *Expr) string {
+	// Only the SQLGlot dialect serializes the internal origin for round-tripping.
+	var origin any
+	if g.d.Name == "" {
+		origin = expression.Arg("origin")
+	}
+	kind := expression.Arg("kind")
+	if origin != nil && kind == nil {
+		kind = LiteralString("START")
+	}
+	return g.fn("TIME_SLICE", expression.Arg("this"), expression.Arg("expression"), expression.Arg("unit"), kind, origin)
+}
+
+// arraysort_sql (generator.py L6385).
+func (g *Generator) arraysortSQL(expression *Expr) string {
+	asc := expression.Arg("asc")
+	nullsFirst := expression.Arg("nulls_first")
+	if (asc != nil && !truthy(asc)) || (nullsFirst != nil && truthy(nullsFirst)) {
+		g.unsupported("ARRAY_SORT only sorts ascending with NULLs last")
+	}
+	return g.fn("ARRAY_SORT", expression.Arg("this"), expression.Arg("expression"))
+}
+
+// baseVarianceSQL mirrors variance_sql (generator.py L6392).
+func (g *Generator) baseVarianceSQL(expression *Expr, window *Expr) string {
+	this := expression.This()
+	name := g.s.VARIANCE_NAME
+	if name == "" {
+		name = g.functionName(expression)
+	}
+	if !expression.ArgB("single_value_returns_zero") {
+		return g.fn(name, this)
+	}
+
+	node := expression
+	for node.Parent() != nil && !node.Parent().IsA(KWindow, KAggFunc, KSelect) {
+		node = node.Parent()
+	}
+	if window == nil && node.Parent().IsA(KWindow) && node.ArgKey() == "this" {
+		g.unsupported("VARIANCE returning 0 for a single value is not supported in a window")
+		return g.fn(name, this)
+	}
+
+	expression.Set("single_value_returns_zero", nil)
+	var count, varianceExpr *Expr
+	if window != nil {
+		count = window.Copy()
+		count.Set("this", New(KCount, "this", count.This().This()))
+		varianceExpr = window
+	} else {
+		varianceExpr = expression
+		count = New(KCount, "this", this.Copy())
+	}
+
+	return g.sql(New(
+		KCase,
+		"this", count,
+		"ifs", []*Expr{
+			New(KIf, "this", LiteralInt(0), "true", Null()),
+			New(KIf, "this", LiteralInt(1), "true", LiteralInt(0)),
+		},
+		"default", varianceExpr,
+	))
+}
+
+// arraysize_sql (generator.py L6422).
+func (g *Generator) baseArraysizeSQL(expression *Expr) string {
 	dim := expression.Expression()
 
 	// For dialects that don't support the dimension arg, we can safely transpile it's default value (1st dimension)
@@ -430,9 +504,9 @@ func (g *Generator) analyzeSQL(expression *Expr) string {
 	if kind != "" {
 		kind = " " + kind
 	}
-	this := g.sqlKey(expression, "this")
-	if this != "" {
-		this = " " + this
+	tables := g.expressions(expression, exprsOpts{key: "tables", flat: true})
+	if tables != "" {
+		tables = " " + tables
 	}
 	mode := g.sqlKey(expression, "mode")
 	if mode != "" {
@@ -450,7 +524,7 @@ func (g *Generator) analyzeSQL(expression *Expr) string {
 	if innerExpression != "" {
 		innerExpression = " " + innerExpression
 	}
-	return "ANALYZE" + options + kind + this + partition + mode + innerExpression + properties
+	return "ANALYZE" + options + kind + tables + partition + mode + innerExpression + properties
 }
 
 // xmltable_sql (generator.py L5976).
@@ -524,11 +598,19 @@ func (g *Generator) declareitemSQL(expression *Expr) string {
 	return variables + kind + def
 }
 
-// recursivewithsearch_sql (generator.py L6015).
+// recursivewithsearch_sql (generator.py L6630).
 func (g *Generator) recursivewithsearchSQL(expression *Expr) string {
 	kind := g.sqlKey(expression, "kind")
 	this := g.sqlKey(expression, "this")
 	set := g.sqlKey(expression, "expression")
+	to := g.sqlKey(expression, "to")
+	if to != "" {
+		to = " TO " + to
+	}
+	def := g.sqlKey(expression, "default")
+	if def != "" {
+		def = " DEFAULT " + def
+	}
 	using := g.sqlKey(expression, "using")
 	if using != "" {
 		using = " USING " + using
@@ -539,7 +621,7 @@ func (g *Generator) recursivewithsearchSQL(expression *Expr) string {
 		kindSQL = kind
 	}
 
-	return kindSQL + " " + this + " SET " + set + using
+	return kindSQL + " " + this + " SET " + set + to + def + using
 }
 
 // parameterizedagg_sql (generator.py L6026).
@@ -573,6 +655,15 @@ func (g *Generator) baseShowSQL(expression *Expr) string {
 func (g *Generator) baseInstallSQL(expression *Expr) string {
 	g.unsupported("Unsupported INSTALL statement")
 	return ""
+}
+
+// liststage_sql (generator.py L6666).
+func (g *Generator) liststageSQL(expression *Expr) string {
+	pattern := g.sqlKey(expression, "pattern")
+	if pattern != "" {
+		pattern = " PATTERN = " + pattern
+	}
+	return "LIST " + g.sqlKey(expression, "this") + pattern
 }
 
 // get_put_sql (generator.py L6047).
@@ -797,19 +888,73 @@ func (g *Generator) localtimestampSQL(expression *Expr) string {
 	return "LOCALTIMESTAMP"
 }
 
-// weekstart_sql (generator.py L6194).
-func (g *Generator) weekstartSQL(expression *Expr) string {
-	this := pyUpper(expression.This().Name())
-	if g.d.S.WEEK_OFFSET == -1 && this == "SUNDAY" {
-		// BigQuery specific optimization since WEEK(SUNDAY) == WEEK
-		return "WEEK"
+// dayofweek_sql (generator.py L3962).
+func (g *Generator) dayofweekSQL(expression *Expr) string {
+	if expression.ArgB("zero_based") == g.s.DAYOFWEEK_ZERO_BASED {
+		return g.nativeDayofweekSQL(expression)
 	}
-
-	return g.fn("WEEK", expression.Arg("this"))
+	var adjusted *Expr
+	if g.s.DAYOFWEEK_ZERO_BASED {
+		adjusted = New(KAdd, "this", expression, "expression", LiteralInt(1))
+	} else {
+		adjusted = New(KSub, "this", expression, "expression", LiteralInt(1))
+	}
+	adjusted.This().Set("zero_based", g.s.DAYOFWEEK_ZERO_BASED)
+	// The outer DayOfWeek already emits the function's comments.
+	adjusted.This().PopComments()
+	return g.sql(New(KParen, "this", adjusted))
 }
 
-// chr_sql (generator.py L6202).
+func (g *Generator) baseNativeDayofweekSQL(expression *Expr) string {
+	name := g.s.DAYOFWEEK_NAME
+	if name == "" {
+		name = g.functionName(expression)
+	}
+	return g.fn(name, expression.This())
+}
+
+// weekstartName mirrors Generator.weekstart_name.
+func (g *Generator) weekstartName(expression *Expr) string {
+	this := pyUpper(expression.This().Name())
+	dowFromWeekStartDay, ok := WEEK_START_DAY_TO_DOW[this]
+	dowFromWeekOffset := weekOffsetToDow(g.d.S.WEEK_OFFSET)
+	if !ok || dowFromWeekStartDay != dowFromWeekOffset {
+		g.unsupported("WEEK(" + this + ") is not supported; falling back to the default week start day")
+	}
+	return "WEEK"
+}
+
+// weekstart_sql (generator.py L6834).
+func (g *Generator) weekstartSQL(expression *Expr) string {
+	name := g.weekstartName(expression)
+	if expression.Parent().IsA(KDateTrunc) {
+		return g.sql(LiteralString(name))
+	}
+	return name
+}
+
+// datetrunc_sql (generator.py L6843).
+func (g *Generator) datetruncSQL(expression *Expr) string {
+	g.warnUnsupportedArg(expression, "century_from_zero", "")
+	unit := expression.ArgE("unit")
+	if unit.IsString() && (pyUpperEq(unit.Name(), "WEEK_OF_MONTH") || pyUpperEq(unit.Name(), "WEEK_OF_YEAR")) {
+		g.unsupported("Unexpected interval unit: " + unit.Name())
+	}
+	return g.functionFallbackSQL(expression)
+}
+
+// chr_sql (generator.py L6851).
 func (g *Generator) baseChrSQL(expression *Expr, name string) string {
+	args := expression.Expressions()
+	if len(args) > 1 && !g.s.SUPPORTS_MULTI_ARG_CHR {
+		// CHAR(72, 105) -> CHR(72) || CHR(105)
+		res := New(KChr, "expressions", []*Expr{args[0].Copy()})
+		for _, arg := range args[1:] {
+			res = New(KDPipe, "this", res, "expression", New(KChr, "expressions", []*Expr{arg.Copy()}))
+		}
+		return g.sql(res)
+	}
+
 	this := g.expressions(expression, exprsOpts{})
 	charset := g.sqlKey(expression, "charset")
 	using := ""
@@ -819,12 +964,30 @@ func (g *Generator) baseChrSQL(expression *Expr, name string) string {
 	return g.fn(name, this+using)
 }
 
-// block_sql (generator.py L6208).
+// weightstring_sql (generator.py L6863).
+func (g *Generator) weightstringSQL(expression *Expr) string {
+	to := g.sqlKey(expression, "to")
+	if to != "" {
+		to = " AS " + to
+	}
+	return g.fn("WEIGHT_STRING", g.sqlKey(expression, "this")+to)
+}
+
+// block_sql (generator.py L6868).
 func (g *Generator) blockSQL(expression *Expr) string {
 	expressions := g.expressions(expression, exprsOpts{sep: strp2("; "), flat: true})
 	if expressions != "" {
+		if expression.ArgB("begin") {
+			return "BEGIN " + expressions
+		}
 		return expressions
 	}
+	return ""
+}
+
+// functionspecification_sql (generator.py L6874).
+func (g *Generator) functionspecificationSQL(expression *Expr) string {
+	g.unsupported("Unsupported Inline UDFs syntax")
 	return ""
 }
 
@@ -840,9 +1003,39 @@ func (g *Generator) baseIfblockSQL(expression *Expr) string {
 	return ""
 }
 
+// casestatement_sql (generator.py L6884).
+func (g *Generator) casestatementSQL(expression *Expr) string {
+	g.unsupported("Unsupported Case statement syntax")
+	return ""
+}
+
 // whileblock_sql (generator.py L6220).
 func (g *Generator) baseWhileblockSQL(expression *Expr) string {
 	g.unsupported("Unsupported While block syntax")
+	return ""
+}
+
+// loopblock_sql (generator.py L6892).
+func (g *Generator) loopblockSQL(expression *Expr) string {
+	g.unsupported("Unsupported Loop block syntax")
+	return ""
+}
+
+// repeatblock_sql (generator.py L6896).
+func (g *Generator) repeatblockSQL(expression *Expr) string {
+	g.unsupported("Unsupported Repeat block syntax")
+	return ""
+}
+
+// leave_sql (generator.py L6900).
+func (g *Generator) leaveSQL(expression *Expr) string {
+	g.unsupported("Unsupported Leave syntax")
+	return ""
+}
+
+// iterate_sql (generator.py L6904).
+func (g *Generator) iterateSQL(expression *Expr) string {
+	g.unsupported("Unsupported Iterate syntax")
 	return ""
 }
 
@@ -856,6 +1049,19 @@ func (g *Generator) baseExecuteSQL(expression *Expr) string {
 func (g *Generator) baseExecutesqlSQL(expression *Expr) string {
 	g.unsupported("Unsupported Execute syntax")
 	return ""
+}
+
+// executeimmediate_sql (generator.py L6917).
+func (g *Generator) executeimmediateSQL(expression *Expr) string {
+	if !g.s.SUPPORTS_EXECUTE_IMMEDIATE {
+		g.unsupported("EXECUTE IMMEDIATE is not supported")
+		return ""
+	}
+	using := g.expressions(expression, exprsOpts{flat: true})
+	if using != "" {
+		using = " USING " + using
+	}
+	return "EXECUTE IMMEDIATE " + g.sqlKey(expression, "this") + using
 }
 
 // altermodifysqlsecurity_sql (generator.py L6232).

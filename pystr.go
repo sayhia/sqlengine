@@ -153,6 +153,122 @@ func pyIsDigit(s string) bool {
 	return true
 }
 
+// pyIsASCII reports whether s contains only ASCII bytes.
+func pyIsASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// utf8ToLatin1 encodes s as UTF-8 bytes and decodes each byte as a Latin-1 rune.
+func utf8ToLatin1(s string) string {
+	if pyIsASCII(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i := range len(s) {
+		b.WriteRune(rune(s[i]))
+	}
+	return b.String()
+}
+
+// decodeUnicodeEscapes mirrors sqlglot.helper.decode_unicode_escapes.
+func decodeUnicodeEscapes(text, escape string, strict bool) (string, error) {
+	escRunes := []rune(escape)
+	if len(escRunes) != 1 {
+		return "", &ValueError{Msg: "Invalid Unicode escape"}
+	}
+	esc := escRunes[0]
+	runes := []rune(text)
+	var units []uint16
+	isHex := func(r rune) bool {
+		return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+	}
+	parseHex := func(rs []rune) (uint32, bool) {
+		var v uint32
+		for _, r := range rs {
+			if !isHex(r) {
+				return 0, false
+			}
+			var d uint32
+			switch {
+			case r >= '0' && r <= '9':
+				d = uint32(r - '0')
+			case r >= 'a' && r <= 'f':
+				d = uint32(r-'a') + 10
+			default:
+				d = uint32(r-'A') + 10
+			}
+			v = (v << 4) | d
+		}
+		return v, true
+	}
+	appendRune := func(r rune) {
+		if r <= 0xFFFF {
+			units = append(units, uint16(r))
+		} else {
+			r -= 0x10000
+			units = append(units, uint16(0xD800+(r>>10)), uint16(0xDC00+(r&0x3FF)))
+		}
+	}
+	for i := 0; i < len(runes); {
+		if runes[i] != esc {
+			appendRune(runes[i])
+			i++
+			continue
+		}
+		if i+1 < len(runes) && runes[i+1] == '+' && i+7 < len(runes) {
+			if cp, ok := parseHex(runes[i+2 : i+8]); ok {
+				if cp > 0x10FFFF {
+					return "", &ValueError{Msg: "Invalid Unicode escape"}
+				}
+				appendRune(rune(cp))
+				i += 8
+				continue
+			}
+		}
+		if i+4 < len(runes) {
+			if cp, ok := parseHex(runes[i+1 : i+5]); ok {
+				appendRune(rune(cp))
+				i += 5
+				continue
+			}
+		}
+		if i+1 < len(runes) && runes[i+1] == esc {
+			appendRune(esc)
+			i += 2
+			continue
+		}
+		if strict {
+			return "", &ValueError{Msg: "Invalid Unicode escape"}
+		}
+		appendRune(esc)
+		i++
+	}
+	// Decode UTF-16 units strictly (rejecting unpaired surrogates, matching Python .decode("utf-16")).
+	var out strings.Builder
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		if u >= 0xD800 && u <= 0xDBFF {
+			if i+1 >= len(units) || units[i+1] < 0xDC00 || units[i+1] > 0xDFFF {
+				return "", &ValueError{Msg: "Invalid Unicode surrogate"}
+			}
+			cp := 0x10000 + ((rune(u) - 0xD800) << 10) + (rune(units[i+1]) - 0xDC00)
+			out.WriteRune(cp)
+			i++
+		} else if u >= 0xDC00 && u <= 0xDFFF {
+			return "", &ValueError{Msg: "Invalid Unicode surrogate"}
+		} else {
+			out.WriteRune(rune(u))
+		}
+	}
+	return out.String(), nil
+}
+
 // pyRepr mirrors repr() of a Python str.
 func pyRepr(s string) string {
 	quote := byte('\'')

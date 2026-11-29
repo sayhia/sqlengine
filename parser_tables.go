@@ -14,26 +14,30 @@ import (
 // ---------------------------------------------------------------------------------------------
 
 // FromArgList mirrors Func.from_arg_list: positional args are mapped onto the class arg_types
-// in order. If the class has is_var_len_args, the last arg type receives the remaining args as
-// a list (possibly empty). Extra args of non var-len functions are dropped (zip semantics).
+// in order. If the class has is_var_len_args, the arg identified by var_len_arg_key receives
+// the remaining args as a list (possibly empty), and trailing args after it are left unset.
 func FromArgList(kind Kind, args []*Expr) *Expr {
 	argTypes := kind.ArgTypes()
 	kv := make([]any, 0, 2*len(argTypes))
 	if kind.isVarLenArgs() {
-		// If this function supports variable length argument treat the last argument as such.
-		nonVarLen := argTypes[:len(argTypes)-1]
-		numNonVar := len(nonVarLen)
-		for i, a := range nonVarLen {
-			if i >= len(args) {
-				break
+		varKey := kind.varLenArgKey()
+		varIdx := len(argTypes) - 1
+		if varKey != "" {
+			for i, a := range argTypes {
+				if a.name == varKey {
+					varIdx = i
+					break
+				}
 			}
-			kv = append(kv, a.name, args[i])
+		}
+		for i := 0; i < varIdx && i < len(args); i++ {
+			kv = append(kv, argTypes[i].name, args[i])
 		}
 		rest := []*Expr{}
-		if len(args) > numNonVar {
-			rest = append(rest, args[numNonVar:]...)
+		if len(args) > varIdx {
+			rest = append(rest, args[varIdx:]...)
 		}
-		kv = append(kv, argTypes[len(argTypes)-1].name, rest)
+		kv = append(kv, argTypes[varIdx].name, rest)
 	} else {
 		for i, a := range argTypes {
 			if i >= len(args) {
@@ -90,6 +94,28 @@ func buildLike(args []*Expr) *Expr {
 		return New(KEscape, "this", like, "expression", seqGet(args, 2))
 	}
 	return like
+}
+
+// buildSortArray mirrors build_sort_array.
+func buildSortArray(args []*Expr) *Expr {
+	asc := seqGet(args, 1)
+	var nullsFirst *Expr
+	if asc == nil {
+		nullsFirst = Boolean(true)
+	} else {
+		nullsFirst = asc.Copy()
+	}
+	return New(KArraySort, "this", seqGet(args, 0), "asc", asc, "nulls_first", nullsFirst)
+}
+
+// buildArraySortNullsLast mirrors build_array_sort_nulls_last.
+func buildArraySortNullsLast(args []*Expr) *Expr {
+	comparator := seqGet(args, 1)
+	var nullsFirst *Expr
+	if comparator == nil {
+		nullsFirst = Boolean(false)
+	}
+	return New(KArraySort, "this", seqGet(args, 0), "expression", comparator, "nulls_first", nullsFirst)
 }
 
 // binaryRangeParser mirrors binary_range_parser.
@@ -166,7 +192,7 @@ func buildExtractJSONWithPath(exprType Kind) FuncBuilder {
 }
 
 // buildMod mirrors build_mod.
-func buildMod(args []*Expr) *Expr {
+func buildMod(args []*Expr, d *Dialect) *Expr {
 	this := seqGet(args, 0)
 	expression := seqGet(args, 1)
 
@@ -178,7 +204,7 @@ func buildMod(args []*Expr) *Expr {
 		expression = New(KParen, "this", expression)
 	}
 
-	return New(KMod, "this", this, "expression", expression)
+	return New(KMod, "this", this, "expression", expression, "safe", d.S.SAFE_DIVISION)
 }
 
 // buildPad mirrors build_pad (is_left defaults to True in Python).
@@ -283,8 +309,39 @@ func buildArrayRemove(args []*Expr, d *Dialect) *Expr {
 		KArrayRemove,
 		"this", seqGet(args, 0),
 		"expression", seqGet(args, 1),
-		"null_propagation", d.S.ARRAY_FUNCS_PROPAGATES_NULLS,
+		"null_propagation", d.S.ARRAY_REMOVE_PROPAGATES_NULLS,
 	)
+}
+
+func buildJSONExtract(p *Parser, this, path *Expr) *Expr {
+	return p.expression(New(
+		KJSONExtract,
+		"this", this,
+		"expression", p.d.toJSONPath(path),
+		"only_json_types", p.s.JSON_ARROWS_REQUIRE_JSON_TYPE,
+	))
+}
+
+func buildJSONExtractScalar(p *Parser, this, path *Expr) *Expr {
+	return p.expression(New(
+		KJSONExtractScalar,
+		"this", this,
+		"expression", p.d.toJSONPath(path),
+		"only_json_types", p.s.JSON_ARROWS_REQUIRE_JSON_TYPE,
+		"scalar_only", p.d.S.JSON_EXTRACT_SCALAR_SCALAR_ONLY,
+	))
+}
+
+func buildJSONBExtract(p *Parser, this, path *Expr) *Expr {
+	return p.expression(New(KJSONBExtract, "this", this, "expression", path))
+}
+
+func buildJSONBExtractScalar(p *Parser, this, path *Expr) *Expr {
+	return p.expression(New(KJSONBExtractScalar, "this", this, "expression", path))
+}
+
+func buildJSONBContainsTopKey(p *Parser, this, key *Expr) *Expr {
+	return p.expression(New(KJSONBContainsTopKey, "this", this, "expression", key))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -522,10 +579,16 @@ func newBaseParserSettings() *ParserSettings {
 		}
 		return nil
 	}
+	for _, name := range KDayOfWeek.SQLNames() {
+		functions[name] = func(args []*Expr, _ *Dialect) *Expr {
+			return New(KDayOfWeek, "this", seqGet(args, 0))
+		}
+	}
 	maps.Copy(functions, map[string]FuncBuilder{
 		"ARRAY": func(args []*Expr, _ *Dialect) *Expr {
 			return New(KArray, "expressions", args)
 		},
+		"SORT_ARRAY":   func(args []*Expr, _ *Dialect) *Expr { return buildSortArray(args) },
 		"ARRAYAGG":     arrayAgg,
 		"ARRAY_AGG":    arrayAgg,
 		"ARRAY_APPEND": buildArrayAppend,
@@ -614,7 +677,7 @@ func newBaseParserSettings() *ParserSettings {
 		"LPAD":     func(args []*Expr, _ *Dialect) *Expr { return buildPad(args, true) },
 		"LEFTPAD":  func(args []*Expr, _ *Dialect) *Expr { return buildPad(args, true) },
 		"LTRIM":    func(args []*Expr, _ *Dialect) *Expr { return buildTrim(args, true, false) },
-		"MOD":      func(args []*Expr, _ *Dialect) *Expr { return buildMod(args) },
+		"MOD":      buildMod,
 		"RIGHTPAD": func(args []*Expr, _ *Dialect) *Expr { return buildPad(args, false) },
 		"RPAD":     func(args []*Expr, _ *Dialect) *Expr { return buildPad(args, false) },
 		"RTRIM":    func(args []*Expr, _ *Dialect) *Expr { return buildTrim(args, false, false) },
@@ -641,7 +704,7 @@ func newBaseParserSettings() *ParserSettings {
 			)
 		},
 		"UNNEST": func(args []*Expr, _ *Dialect) *Expr {
-			return New(KUnnest, "expressions", ensureList(seqGet(args, 0)))
+			return New(KUnnest, "expressions", args)
 		},
 		"UPPER": func(args []*Expr, _ *Dialect) *Expr { return buildUpper(args) },
 		"UUID": func(args []*Expr, d *Dialect) *Expr {
@@ -667,7 +730,11 @@ func newBaseParserSettings() *ParserSettings {
 		},
 		TK_FARROW: func(p *Parser, expressions []*Expr) *Expr {
 			this := chunkGVar(expressions[0].Name())
-			return p.expression(New(KKwarg, "this", this, "expression", p.parseDisjunction()))
+			expr := p.parseDisjunction()
+			if expr == nil {
+				expr = p.parseSelect(false, false, true, true, true, nil)
+			}
+			return p.expression(New(KKwarg, "this", this, "expression", expr))
 		},
 	}
 
@@ -680,33 +747,17 @@ func newBaseParserSettings() *ParserSettings {
 		TK_DCOLON: func(p *Parser, this, to *Expr) *Expr {
 			return p.buildCast(p.s.STRICT_CAST, "this", this, "to", to)
 		},
-		TK_ARROW: func(p *Parser, this, path *Expr) *Expr {
-			return p.expression(New(
-				KJSONExtract,
-				"this", this,
-				"expression", p.d.toJSONPath(path),
-				"only_json_types", p.s.JSON_ARROWS_REQUIRE_JSON_TYPE,
-			))
-		},
-		TK_DARROW: func(p *Parser, this, path *Expr) *Expr {
-			return p.expression(New(
-				KJSONExtractScalar,
-				"this", this,
-				"expression", p.d.toJSONPath(path),
-				"only_json_types", p.s.JSON_ARROWS_REQUIRE_JSON_TYPE,
-				"scalar_only", p.d.S.JSON_EXTRACT_SCALAR_SCALAR_ONLY,
-			))
-		},
-		TK_HASH_ARROW: func(p *Parser, this, path *Expr) *Expr {
-			return p.expression(New(KJSONBExtract, "this", this, "expression", path))
-		},
-		TK_DHASH_ARROW: func(p *Parser, this, path *Expr) *Expr {
-			return p.expression(New(KJSONBExtractScalar, "this", this, "expression", path))
-		},
-		TK_PLACEHOLDER: func(p *Parser, this, key *Expr) *Expr {
-			return p.expression(New(KJSONBContains, "this", this, "expression", key))
-		},
+		TK_ARROW:       buildJSONExtract,
+		TK_DARROW:      buildJSONExtractScalar,
+		TK_HASH_ARROW:  buildJSONBExtract,
+		TK_DHASH_ARROW: buildJSONBExtractScalar,
+		TK_PLACEHOLDER: buildJSONBContainsTopKey,
 	}
+
+	// JSON_OPERATORS
+	s.JSON_OPERATORS = map[TokenType]columnOperatorFn{}
+	// EXTRACT_FUNCTIONS
+	s.EXTRACT_FUNCTIONS = map[string]func([]*Expr) *Expr{}
 
 	// EXPRESSION_PARSERS
 	s.EXPRESSION_PARSERS = map[Kind]parseFn{
@@ -731,7 +782,7 @@ func newBaseParserSettings() *ParserSettings {
 		KLimit:                 func(p *Parser) *Expr { return p.parseLimit(nil, false, false) },
 		KOffset:                func(p *Parser) *Expr { return p.parseOffset(nil) },
 		KOrder:                 func(p *Parser) *Expr { return p.parseOrder(nil, false) },
-		KOrdered:               func(p *Parser) *Expr { return p.parseOrdered(nil) },
+		KOrdered:               func(p *Parser) *Expr { return p.parseOrderedWithAll() },
 		KProperties:            func(p *Parser) *Expr { return p.parseProperties(false) },
 		KPartitionedByProperty: func(p *Parser) *Expr { return p.parsePartitionedBy() },
 		KQualify:               func(p *Parser) *Expr { return p.parseQualify() },
@@ -759,6 +810,7 @@ func newBaseParserSettings() *ParserSettings {
 		TK_COMMIT:   func(p *Parser) *Expr { return p.parseCommitOrRollback() },
 		TK_COPY:     func(p *Parser) *Expr { return p.parseCopy() },
 		TK_CREATE:   func(p *Parser) *Expr { return p.parseCreate() },
+		TK_DECLARE:  func(p *Parser) *Expr { return p.parseDeclare() },
 		TK_DELETE:   func(p *Parser) *Expr { return p.parseDelete() },
 		TK_DESC:     func(p *Parser) *Expr { return p.parseDescribe() },
 		TK_DESCRIBE: func(p *Parser) *Expr { return p.parseDescribe() },
@@ -798,10 +850,10 @@ func newBaseParserSettings() *ParserSettings {
 			return p.expression(New(KNeg, "this", p.parseUnary()))
 		},
 		TK_PIPE_SLASH: func(p *Parser) *Expr {
-			return p.expression(New(KSqrt, "this", p.parseUnary()))
+			return p.expression(New(KSqrt, "this", p.parseTerm()))
 		},
 		TK_DPIPE_SLASH: func(p *Parser) *Expr {
-			return p.expression(New(KCbrt, "this", p.parseUnary()))
+			return p.expression(New(KCbrt, "this", p.parseTerm()))
 		},
 	}
 
@@ -812,6 +864,9 @@ func newBaseParserSettings() *ParserSettings {
 				return p.expressionTok(New(KRawString, "this", token.Text), token)
 			},
 			TK_NATIONAL_STRING: func(p *Parser, token *Token) *Expr {
+				return p.expressionTok(New(KNational, "this", token.Text), token)
+			},
+			TK_NATIONAL_RAW_STRING: func(p *Parser, token *Token) *Expr {
 				return p.expressionTok(New(KNational, "this", token.Text), token)
 			},
 			TK_RAW_STRING: func(p *Parser, token *Token) *Expr {
@@ -910,6 +965,7 @@ func newBaseParserSettings() *ParserSettings {
 		TK_OPERATOR:   func(p *Parser, this *Expr) *Expr { return p.parseOperator(this) },
 		TK_AMP_LT:     binaryRangeParser(KExtendsLeft, false),
 		TK_AMP_GT:     binaryRangeParser(KExtendsRight, false),
+		TK_CARET_AT:   binaryRangeParser(KStartsWith, false),
 	}
 
 	// PIPE_SYNTAX_TRANSFORM_PARSERS
@@ -973,7 +1029,6 @@ func newBaseParserSettings() *ParserSettings {
 		"BLOCKCOMPRESSION": noKwargsE(func(p *Parser) *Expr { return p.parseBlockcompression() }),
 		"CALLED":           noKwargsE(func(p *Parser) *Expr { return p.parseCalledOnNullInputProperty() }),
 		"CHARSET":          characterSet,
-		"CHARACTER SET":    characterSet,
 		"CHECKSUM":         noKwargsE(func(p *Parser) *Expr { return p.parseChecksum() }),
 		"CLUSTER BY":       noKwargsE(func(p *Parser) *Expr { return p.parseClusterProperty() }),
 		"CLUSTERED":        noKwargsE(func(p *Parser) *Expr { return p.parseClusteredBy() }),
@@ -1054,7 +1109,7 @@ func newBaseParserSettings() *ParserSettings {
 		}),
 		"NO":       noKwargsE(func(p *Parser) *Expr { return p.parseNoProperty() }),
 		"ON":       noKwargsE(func(p *Parser) *Expr { return p.parseOnProperty() }),
-		"ORDER BY": noKwargsE(func(p *Parser) *Expr { return p.parseOrder(nil, true) }),
+		"ORDER BY": noKwargsE(func(p *Parser) *Expr { return p.parseOrderOpts(nil, true, false) }),
 		"OUTPUT": noKwargsE(func(p *Parser) *Expr {
 			return p.expression(New(KOutputModelProperty, "this", p.parseSchema(nil)))
 		}),
@@ -1124,9 +1179,6 @@ func newBaseParserSettings() *ParserSettings {
 		"AUTO_INCREMENT": autoIncrement,
 		"CASESPECIFIC": func(p *Parser) *Expr {
 			return p.expression(New(KCaseSpecificColumnConstraint, "not_", false))
-		},
-		"CHARACTER SET": func(p *Parser) *Expr {
-			return p.expression(New(KCharacterSetColumnConstraint, "this", p.parseVarOrString(false)))
 		},
 		"CHECK": func(p *Parser) *Expr { return p.parseCheckConstraint() },
 		"COLLATE": func(p *Parser) *Expr {
@@ -1290,6 +1342,7 @@ func newBaseParserSettings() *ParserSettings {
 		"TRIM":           func(p *Parser) *Expr { return p.parseTrim() },
 		"TRY_CAST":       func(p *Parser) *Expr { return p.parseCast(false, true) },
 		"TRY_CONVERT":    func(p *Parser) *Expr { return p.parseConvert(false, true) },
+		"WEIGHT_STRING":  func(p *Parser) *Expr { return p.parseWeightString() },
 		"XMLELEMENT":     func(p *Parser) *Expr { return p.parseXmlElement() },
 		"XMLTABLE":       func(p *Parser) *Expr { return p.parseXmlTable() },
 	})
@@ -1324,7 +1377,6 @@ func newBaseParserSettings() *ParserSettings {
 			return "sort", anyExpr(p.parseSort(KSort, TK_SORT_BY))
 		},
 		TK_CONNECT_BY: func(p *Parser) (string, any) { return "connect", anyExpr(p.parseConnect(true)) },
-		TK_START_WITH: func(p *Parser) (string, any) { return "connect", anyExpr(p.parseConnect(false)) },
 	}
 
 	// SET_PARSERS
@@ -1341,7 +1393,7 @@ func newBaseParserSettings() *ParserSettings {
 	// TYPE_LITERAL_PARSERS
 	s.TYPE_LITERAL_PARSERS = map[DType]typeLiteralParseFn{
 		DT_JSON: func(p *Parser, this, _ *Expr) *Expr {
-			return p.expression(New(KParseJSON, "this", this))
+			return p.expression(New(KParseJSON, "this", this, "is_literal", true))
 		},
 	}
 
@@ -1393,6 +1445,8 @@ func cloneParserSettings(s *ParserSettings) *ParserSettings {
 	c.PRIMARY_PARSERS = maps.Clone(s.PRIMARY_PARSERS)
 	c.PLACEHOLDER_PARSERS = maps.Clone(s.PLACEHOLDER_PARSERS)
 	c.RANGE_PARSERS = maps.Clone(s.RANGE_PARSERS)
+	c.JSON_OPERATORS = maps.Clone(s.JSON_OPERATORS)
+	c.EXTRACT_FUNCTIONS = maps.Clone(s.EXTRACT_FUNCTIONS)
 	c.PIPE_SYNTAX_TRANSFORM_PARSERS = maps.Clone(s.PIPE_SYNTAX_TRANSFORM_PARSERS)
 	c.PROPERTY_PARSERS = maps.Clone(s.PROPERTY_PARSERS)
 	c.CONSTRAINT_PARSERS = maps.Clone(s.CONSTRAINT_PARSERS)

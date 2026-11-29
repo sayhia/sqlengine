@@ -16,12 +16,15 @@ type generatorHooks struct {
 	altersetSQL                            func(g *Generator, expression *Expr) string
 	anyvalueSQL                            func(g *Generator, expression *Expr) string
 	arrayaggSQL                            func(g *Generator, expression *Expr) string
+	arrayinsertSQL                         func(g *Generator, expression *Expr, indexOffset int) string
+	arraysizeSQL                           func(g *Generator, expression *Expr) string
 	attimezoneSQL                          func(g *Generator, expression *Expr) string
 	autoincrementcolumnconstraintSQL       func(g *Generator, expression *Expr) string
 	bitwisenotSQL                          func(g *Generator, expression *Expr) string
 	bitwisexorSQL                          func(g *Generator, expression *Expr) string
 	booleanSQL                             func(g *Generator, expression *Expr) string
 	bracketSQL                             func(g *Generator, expression *Expr) string
+	bytestringSQL                          func(g *Generator, expression *Expr) string
 	castSQL                                func(g *Generator, expression *Expr, safePrefix string) string
 	chrSQL                                 func(g *Generator, expression *Expr, name string) string
 	clusterpropertySQL                     func(g *Generator, expression *Expr) string
@@ -39,6 +42,7 @@ type generatorHooks struct {
 	cteSQL                                 func(g *Generator, expression *Expr) string
 	currentdateSQL                         func(g *Generator, expression *Expr) string
 	datatypeSQL                            func(g *Generator, expression *Expr) string
+	dateaddSQL                             func(g *Generator, expression *Expr) string
 	deleteSQL                              func(g *Generator, expression *Expr) string
 	describeSQL                            func(g *Generator, expression *Expr) string
 	dotSQL                                 func(g *Generator, expression *Expr) string
@@ -51,6 +55,7 @@ type generatorHooks struct {
 	existsSQL                              func(g *Generator, expression *Expr) string
 	extractSQL                             func(g *Generator, expression *Expr) string
 	filterSQL                              func(g *Generator, expression *Expr) string
+	formatSQL                              func(g *Generator, expression *Expr) string
 	formatTime                             func(g *Generator, expression *Expr, inverseTimeMapping map[string]string, inverseTimeTrie *trie) string
 	generatedasidentitycolumnconstraintSQL func(g *Generator, expression *Expr) string
 	hexSQL                                 func(g *Generator, expression *Expr) string
@@ -77,6 +82,7 @@ type generatorHooks struct {
 	matchagainstSQL                        func(g *Generator, expression *Expr) string
 	modSQL                                 func(g *Generator, expression *Expr) string
 	modelattributeSQL                      func(g *Generator, expression *Expr) string
+	nativeDayofweekSQL                     func(g *Generator, expression *Expr) string
 	neqSQL                                 func(g *Generator, expression *Expr) string
 	notSQL                                 func(g *Generator, expression *Expr) string
 	offsetLimitModifiers                   func(g *Generator, expression *Expr, fetch bool, limit *Expr) []string
@@ -92,6 +98,7 @@ type generatorHooks struct {
 	partitionbyrangepropertydynamicSQL     func(g *Generator, expression *Expr) string
 	partitionrangeSQL                      func(g *Generator, expression *Expr) string
 	placeholderSQL                         func(g *Generator, expression *Expr) string
+	posSQL                                 func(g *Generator, expression *Expr) string
 	prewhereSQL                            func(g *Generator, expression *Expr) string
 	queryoptionSQL                         func(g *Generator, expression *Expr) string
 	randSQL                                func(g *Generator, expression *Expr) string
@@ -106,10 +113,14 @@ type generatorHooks struct {
 	setitemSQL                             func(g *Generator, expression *Expr) string
 	showSQL                                func(g *Generator, expression *Expr) string
 	spaceSQL                               func(g *Generator, expression *Expr) string
+	starSQL                                func(g *Generator, expression *Expr) string
 	storedprocedureSQL                     func(g *Generator, expression *Expr) string
 	strtodateSQL                           func(g *Generator, expression *Expr) string
 	strtotimeSQL                           func(g *Generator, expression *Expr) string
+	groupSQL                               func(g *Generator, expression *Expr) string
+	rootProperties                         func(g *Generator, properties *Expr) string
 	structSQL                              func(g *Generator, expression *Expr) string
+	subquerySQL                            func(g *Generator, expression *Expr, sep string) string
 	tableParts                             func(g *Generator, expression *Expr) string
 	tableSQL                               func(g *Generator, expression *Expr, sep string) string
 	tablefromrowsSQL                       func(g *Generator, expression *Expr) string
@@ -125,6 +136,7 @@ type generatorHooks struct {
 	usingpropertySQL                       func(g *Generator, expression *Expr) string
 	uuidSQL                                func(g *Generator, expression *Expr) string
 	valuesSQL                              func(g *Generator, expression *Expr, valuesAsTable bool) string
+	varianceSQL                            func(g *Generator, expression *Expr, window *Expr) string
 	versionSQL                             func(g *Generator, expression *Expr) string
 	whileblockSQL                          func(g *Generator, expression *Expr) string
 	windowSQL                              func(g *Generator, expression *Expr) string
@@ -146,12 +158,15 @@ func defaultGeneratorHooks() generatorHooks {
 		altersetSQL:                            (*Generator).baseAltersetSQL,
 		anyvalueSQL:                            (*Generator).baseAnyvalueSQL,
 		arrayaggSQL:                            (*Generator).baseArrayaggSQL,
+		arrayinsertSQL:                         (*Generator).baseArrayinsertSQL,
+		arraysizeSQL:                           (*Generator).baseArraysizeSQL,
 		attimezoneSQL:                          (*Generator).baseAttimezoneSQL,
 		autoincrementcolumnconstraintSQL:       (*Generator).baseAutoincrementcolumnconstraintSQL,
 		bitwisenotSQL:                          (*Generator).baseBitwisenotSQL,
 		bitwisexorSQL:                          (*Generator).baseBitwisexorSQL,
 		booleanSQL:                             (*Generator).baseBooleanSQL,
 		bracketSQL:                             (*Generator).baseBracketSQL,
+		bytestringSQL:                          (*Generator).baseBytestringSQL,
 		castSQL:                                (*Generator).baseCastSQL,
 		chrSQL:                                 (*Generator).baseChrSQL,
 		clusterpropertySQL:                     (*Generator).baseClusterpropertySQL,
@@ -169,6 +184,7 @@ func defaultGeneratorHooks() generatorHooks {
 		cteSQL:                                 (*Generator).baseCteSQL,
 		currentdateSQL:                         (*Generator).baseCurrentdateSQL,
 		datatypeSQL:                            (*Generator).baseDatatypeSQL,
+		dateaddSQL:                             (*Generator).baseDateaddSQL,
 		deleteSQL:                              (*Generator).baseDeleteSQL,
 		describeSQL:                            (*Generator).baseDescribeSQL,
 		dotSQL:                                 (*Generator).baseDotSQL,
@@ -181,6 +197,7 @@ func defaultGeneratorHooks() generatorHooks {
 		existsSQL:                              (*Generator).baseExistsSQL,
 		extractSQL:                             (*Generator).baseExtractSQL,
 		filterSQL:                              (*Generator).baseFilterSQL,
+		formatSQL:                              (*Generator).baseFormatSQL,
 		formatTime:                             (*Generator).baseFormatTime,
 		generatedasidentitycolumnconstraintSQL: (*Generator).baseGeneratedasidentitycolumnconstraintSQL,
 		hexSQL:                                 (*Generator).baseHexSQL,
@@ -207,6 +224,7 @@ func defaultGeneratorHooks() generatorHooks {
 		matchagainstSQL:                        (*Generator).baseMatchagainstSQL,
 		modSQL:                                 (*Generator).baseModSQL,
 		modelattributeSQL:                      (*Generator).baseModelattributeSQL,
+		nativeDayofweekSQL:                     (*Generator).baseNativeDayofweekSQL,
 		neqSQL:                                 (*Generator).baseNeqSQL,
 		notSQL:                                 (*Generator).baseNotSQL,
 		offsetLimitModifiers:                   (*Generator).baseOffsetLimitModifiers,
@@ -222,6 +240,7 @@ func defaultGeneratorHooks() generatorHooks {
 		partitionbyrangepropertydynamicSQL:     (*Generator).basePartitionbyrangepropertydynamicSQL,
 		partitionrangeSQL:                      (*Generator).basePartitionrangeSQL,
 		placeholderSQL:                         (*Generator).basePlaceholderSQL,
+		posSQL:                                 (*Generator).basePosSQL,
 		prewhereSQL:                            (*Generator).basePrewhereSQL,
 		queryoptionSQL:                         (*Generator).baseQueryoptionSQL,
 		randSQL:                                (*Generator).baseRandSQL,
@@ -236,10 +255,14 @@ func defaultGeneratorHooks() generatorHooks {
 		setitemSQL:                             (*Generator).baseSetitemSQL,
 		showSQL:                                (*Generator).baseShowSQL,
 		spaceSQL:                               (*Generator).baseSpaceSQL,
+		starSQL:                                (*Generator).baseStarSQL,
 		storedprocedureSQL:                     (*Generator).baseStoredprocedureSQL,
 		strtodateSQL:                           (*Generator).baseStrtodateSQL,
 		strtotimeSQL:                           (*Generator).baseStrtotimeSQL,
+		groupSQL:                               (*Generator).baseGroupSQL,
+		rootProperties:                         (*Generator).baseRootProperties,
 		structSQL:                              (*Generator).baseStructSQL,
+		subquerySQL:                            (*Generator).baseSubquerySQL,
 		tableParts:                             (*Generator).baseTableParts,
 		tableSQL:                               (*Generator).baseTableSQL,
 		tablefromrowsSQL:                       (*Generator).baseTablefromrowsSQL,
@@ -255,6 +278,7 @@ func defaultGeneratorHooks() generatorHooks {
 		usingpropertySQL:                       (*Generator).baseUsingpropertySQL,
 		uuidSQL:                                (*Generator).baseUuidSQL,
 		valuesSQL:                              (*Generator).baseValuesSQL,
+		varianceSQL:                            (*Generator).baseVarianceSQL,
 		versionSQL:                             (*Generator).baseVersionSQL,
 		whileblockSQL:                          (*Generator).baseWhileblockSQL,
 		windowSQL:                              (*Generator).baseWindowSQL,
@@ -307,6 +331,14 @@ func (g *Generator) arrayaggSQL(expression *Expr) string {
 	return g.s.h.arrayaggSQL(g, expression)
 }
 
+func (g *Generator) arrayinsertSQL(expression *Expr, indexOffset int) string {
+	return g.s.h.arrayinsertSQL(g, expression, indexOffset)
+}
+
+func (g *Generator) arraysizeSQL(expression *Expr) string {
+	return g.s.h.arraysizeSQL(g, expression)
+}
+
 func (g *Generator) attimezoneSQL(expression *Expr) string {
 	return g.s.h.attimezoneSQL(g, expression)
 }
@@ -329,6 +361,10 @@ func (g *Generator) booleanSQL(expression *Expr) string {
 
 func (g *Generator) bracketSQL(expression *Expr) string {
 	return g.s.h.bracketSQL(g, expression)
+}
+
+func (g *Generator) bytestringSQL(expression *Expr) string {
+	return g.s.h.bytestringSQL(g, expression)
 }
 
 func (g *Generator) castSQL(expression *Expr, safePrefix string) string {
@@ -399,6 +435,10 @@ func (g *Generator) datatypeSQL(expression *Expr) string {
 	return g.s.h.datatypeSQL(g, expression)
 }
 
+func (g *Generator) dateaddSQL(expression *Expr) string {
+	return g.s.h.dateaddSQL(g, expression)
+}
+
 func (g *Generator) deleteSQL(expression *Expr) string {
 	return g.s.h.deleteSQL(g, expression)
 }
@@ -445,6 +485,10 @@ func (g *Generator) extractSQL(expression *Expr) string {
 
 func (g *Generator) filterSQL(expression *Expr) string {
 	return g.s.h.filterSQL(g, expression)
+}
+
+func (g *Generator) formatSQL(expression *Expr) string {
+	return g.s.h.formatSQL(g, expression)
 }
 
 func (g *Generator) formatTime(expression *Expr, inverseTimeMapping map[string]string, inverseTimeTrie *trie) string {
@@ -551,6 +595,10 @@ func (g *Generator) modelattributeSQL(expression *Expr) string {
 	return g.s.h.modelattributeSQL(g, expression)
 }
 
+func (g *Generator) nativeDayofweekSQL(expression *Expr) string {
+	return g.s.h.nativeDayofweekSQL(g, expression)
+}
+
 func (g *Generator) neqSQL(expression *Expr) string {
 	return g.s.h.neqSQL(g, expression)
 }
@@ -611,6 +659,10 @@ func (g *Generator) placeholderSQL(expression *Expr) string {
 	return g.s.h.placeholderSQL(g, expression)
 }
 
+func (g *Generator) posSQL(expression *Expr) string {
+	return g.s.h.posSQL(g, expression)
+}
+
 func (g *Generator) prewhereSQL(expression *Expr) string {
 	return g.s.h.prewhereSQL(g, expression)
 }
@@ -667,6 +719,10 @@ func (g *Generator) spaceSQL(expression *Expr) string {
 	return g.s.h.spaceSQL(g, expression)
 }
 
+func (g *Generator) starSQL(expression *Expr) string {
+	return g.s.h.starSQL(g, expression)
+}
+
 func (g *Generator) storedprocedureSQL(expression *Expr) string {
 	return g.s.h.storedprocedureSQL(g, expression)
 }
@@ -679,8 +735,20 @@ func (g *Generator) strtotimeSQL(expression *Expr) string {
 	return g.s.h.strtotimeSQL(g, expression)
 }
 
+func (g *Generator) groupSQL(expression *Expr) string {
+	return g.s.h.groupSQL(g, expression)
+}
+
+func (g *Generator) rootProperties(properties *Expr) string {
+	return g.s.h.rootProperties(g, properties)
+}
+
 func (g *Generator) structSQL(expression *Expr) string {
 	return g.s.h.structSQL(g, expression)
+}
+
+func (g *Generator) subquerySQL(expression *Expr, sep string) string {
+	return g.s.h.subquerySQL(g, expression, sep)
 }
 
 func (g *Generator) tableParts(expression *Expr) string {
@@ -741,6 +809,10 @@ func (g *Generator) uuidSQL(expression *Expr) string {
 
 func (g *Generator) valuesSQL(expression *Expr, valuesAsTable bool) string {
 	return g.s.h.valuesSQL(g, expression, valuesAsTable)
+}
+
+func (g *Generator) varianceSQL(expression *Expr, window *Expr) string {
+	return g.s.h.varianceSQL(g, expression, window)
 }
 
 func (g *Generator) versionSQL(expression *Expr) string {

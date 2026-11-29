@@ -19,15 +19,22 @@ const (
 	HIVE_DATEINT_FORMAT = "'yyyyMMdd'"
 )
 
-// The default formats above, as rendered by the lenient rewrite (non-padded month/day).
-var HIVE_NON_PADDED_TIME_FORMATS = []string{"'yyyy-M-d HH:mm:ss'", "'yyyy-M-d'"}
+// The default formats above, as rendered by the lenient rewrite (non-padded month/day/time).
+var HIVE_NON_PADDED_TIME_FORMATS = []string{"'yyyy-M-d H:m:s'", "'yyyy-M-d'"}
 
 // Expressions that parse a string with a format (vs. formatting one, like TimeToStr).
 var hivePARSE_TIME_EXPRESSIONS = []Kind{KStrToTime, KStrToDate, KStrToUnix, KTsOrDsToDate}
 
-var hiveCANONICAL_TIME_FORMAT = regexp.MustCompile(`%(?:mstrict|dstrict|[-:].|.)`)
+var hiveCANONICAL_TIME_FORMAT = regexp.MustCompile(`%(?:[mdHIMS]strict|[-:].|.)`)
 
-var hiveLAX_TO_NON_PADDED_FORMATS = map[string]string{"%m": "%-m", "%d": "%-d"}
+var hiveLAX_TO_NON_PADDED_FORMATS = map[string]string{
+	"%m": "%-m",
+	"%d": "%-d",
+	"%H": "%-H",
+	"%I": "%-I",
+	"%M": "%-M",
+	"%S": "%-S",
+}
 
 // hiveLenientParseFormat mirrors generators.hive._lenient_parse_format.
 //
@@ -279,8 +286,10 @@ func hiveDateDiffSQL(g *Generator, e *Expr) string {
 
 // hiveArraySortSQL mirrors generators.hive._array_sort_sql.
 func hiveArraySortSQL(g *Generator, e *Expr) string {
-	if e.ArgB("expression") {
-		g.unsupported("Hive's SORT_ARRAY does not support a comparator.")
+	dhUnsupportedArgs(g, e, "expression")
+	asc, hasNF, nf, ok := arraySortOrder(e)
+	if !ok || !asc || (hasNF && !nf) {
+		g.unsupported("Hive's SORT_ARRAY only sorts ascending with NULLs first")
 	}
 	return g.fn("SORT_ARRAY", e.Arg("this"))
 }
@@ -368,10 +377,8 @@ func customizeHiveGenerator(d *Dialect) {
 	T[KArrayToString] = func(g *Generator, e *Expr) string { return g.fn("CONCAT_WS", e.Arg("expression"), e.Arg("this")) }
 	T[KArraySort] = hiveArraySortSQL
 	T[KWith] = noRecursiveCteSQL
-	T[KDateAdd] = hiveAddDateSQL
 	T[KDateDiff] = hiveDateDiffSQL
 	T[KDateStrToDate] = datestrtodateSQL
-	T[KDateSub] = hiveAddDateSQL
 	T[KDateToDi] = func(g *Generator, e *Expr) string {
 		return "CAST(DATE_FORMAT(" + g.sqlKey(e, "this") + ", " + HIVE_DATEINT_FORMAT + ") AS INT)"
 	}
@@ -440,7 +447,9 @@ func customizeHiveGenerator(d *Dialect) {
 	T[KTimeStrToDate] = renameFunc("TO_DATE")
 	T[KTimeStrToTime] = func(g *Generator, e *Expr) string { return timestrtotimeSQL(g, e, false) }
 	T[KTimeStrToUnix] = renameFunc("UNIX_TIMESTAMP")
-	T[KTimestampTrunc] = func(g *Generator, e *Expr) string { return g.fn("TRUNC", e.Arg("this"), unitToStr(e, "DAY")) }
+	T[KTimestampTrunc] = func(g *Generator, e *Expr) string {
+		return g.fn("TRUNC", e.Arg("this"), weekstartUnitToStr(g, e, "DAY", false))
+	}
 	T[KTimeToUnix] = renameFunc("UNIX_TIMESTAMP")
 	T[KToBase64] = renameFunc("BASE64")
 	T[KTsOrDiToDi] = func(g *Generator, e *Expr) string {
@@ -449,7 +458,7 @@ func customizeHiveGenerator(d *Dialect) {
 	T[KTsOrDsAdd] = hiveAddDateSQL
 	T[KTsOrDsDiff] = hiveDateDiffSQL
 	T[KTsOrDsToDate] = hiveToDateSQL
-	T[KTryCast] = noTrycastSQL
+	T[KTryCast] = func(g *Generator, e *Expr) string { return g.castSQL(e, "") }
 	T[KTrim] = func(g *Generator, e *Expr) string { return trimSQL(g, e, "") }
 	T[KUnicode] = renameFunc("ASCII")
 	T[KUnixToStr] = func(g *Generator, e *Expr) string {
@@ -474,7 +483,6 @@ func customizeHiveGenerator(d *Dialect) {
 	T[KPrimaryKeyColumnConstraint] = func(g *Generator, e *Expr) string { return "PRIMARY KEY" }
 	T[KWeekOfYear] = renameFunc("WEEKOFYEAR")
 	T[KDayOfMonth] = renameFunc("DAYOFMONTH")
-	T[KDayOfWeek] = renameFunc("DAYOFWEEK")
 	levenshtein := renameFunc("LEVENSHTEIN")
 	T[KLevenshtein] = func(g *Generator, e *Expr) string {
 		dhUnsupportedArgs(g, e, "ins_cost", "del_cost", "sub_cost", "max_dist")
@@ -482,6 +490,7 @@ func customizeHiveGenerator(d *Dialect) {
 	}
 
 	M := d.G.methods
+	M[KDateSub] = hiveDatesubSQL
 	M[KRowFormatSerdeProperty] = hiveRowformatserdepropertySQL
 	M[KTrunc] = hiveTruncSQL
 	M[KSerdeProperties] = hiveSerdepropertiesSQL
@@ -489,6 +498,7 @@ func customizeHiveGenerator(d *Dialect) {
 	M[KFileFormatProperty] = hiveFileformatpropertySQL
 
 	h := &d.G.h
+	h.dateaddSQL = hiveDateaddSQL
 	h.formatTime = hiveFormatTime
 	h.ignorenullsSQL = hiveIgnorenullsSQL
 	h.unnestSQL = hiveUnnestSQL
@@ -506,6 +516,50 @@ func customizeHiveGenerator(d *Dialect) {
 	h.altersetSQL = hiveAltersetSQL
 	h.existsSQL = hiveExistsSQL
 	h.usingpropertySQL = hiveUsingpropertySQL
+}
+
+// hiveDateaddSQL mirrors HiveGenerator.dateadd_sql.
+func hiveDateaddSQL(g *Generator, e *Expr) string {
+	unit := pyUpper(e.Text("unit"))
+	if unit == "HOUR" || unit == "MINUTE" || unit == "SECOND" {
+		this := CastExpr(e.This(), DT_TIMESTAMP, true, g.d)
+		amount := e.Expression()
+		if amount != nil && amount.IsNumber() {
+			if pyv, isInt := amount.toPyNumber(); pyv != nil {
+				var s string
+				if isInt {
+					iv, _ := pyv.Int(nil)
+					s = iv.String()
+				} else {
+					f, _ := pyv.Float64()
+					s = strconv.FormatFloat(f, 'g', -1, 64)
+					if !strings.ContainsAny(s, ".eE") {
+						s += ".0"
+					}
+				}
+				amount = LiteralString(s)
+			}
+		} else if amount != nil && !amount.IsString() {
+			// Hive's interval constructor does not accept NULL amounts.
+			isNull := dhBinop(KIs, amount, New(KNull))
+			this = New(KIf, "this", isNull, "true", New(KNull), "false", this)
+			amount = dhFunc("COALESCE", amount, 0)
+		}
+
+		interval := New(KInterval, "this", amount, "unit", e.Arg("unit"))
+		op := KAdd
+		if e.IsA(KDateSub) {
+			op = KSub
+		}
+		return dateDeltaToBinarySQL(g, e, dhBinop(op, this, interval))
+	}
+
+	return hiveAddDateSQL(g, e)
+}
+
+// hiveDatesubSQL mirrors HiveGenerator.datesub_sql.
+func hiveDatesubSQL(g *Generator, e *Expr) string {
+	return g.dateaddSQL(e)
 }
 
 // hiveFormatTime mirrors HiveGenerator.format_time.
@@ -625,7 +679,7 @@ func hiveDatatypeSQL(g *Generator, e *Expr) string {
 		e.Set("expressions", nil)
 	} else if dhIsType(e, DT_TEXT) && len(exprs) > 0 {
 		e.Set("this", DT_VARCHAR)
-	} else if isDType && DataType_TEMPORAL_TYPES.Has(dt) {
+	} else if !g.s.SUPPORTS_TEMPORAL_PRECISION && isDType && DataType_TEMPORAL_TYPES.Has(dt) {
 		e.Set("expressions", nil)
 	} else if dhIsType(e, DT_FLOAT) {
 		sizeExpression := e.Find(KDataTypeParam)
@@ -677,6 +731,10 @@ func hiveColumndefSQL(g *Generator, e *Expr, sep string) string {
 
 // hiveAltercolumnSQL mirrors HiveGenerator.altercolumn_sql.
 func hiveAltercolumnSQL(g *Generator, e *Expr) string {
+	if e.ArgB("exists") {
+		g.unsupported("ALTER COLUMN IF EXISTS is not supported by this dialect")
+	}
+
 	this := g.sqlKey(e, "this")
 	newName := g.sqlKey(e, "rename_to")
 	if newName == "" {
@@ -689,10 +747,10 @@ func hiveAltercolumnSQL(g *Generator, e *Expr) string {
 	}
 	def := g.sqlKey(e, "default")
 	visible := e.ArgB("visible")
-	allowNull := e.ArgB("allow_null")
+	allowNull := e.Arg("allow_null")
 	drop := e.ArgB("drop")
 
-	if def != "" || drop || visible || allowNull {
+	if def != "" || drop || visible || allowNull != nil {
 		g.unsupported("Unsupported CHANGE COLUMN syntax")
 	}
 

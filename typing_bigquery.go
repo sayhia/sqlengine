@@ -37,41 +37,26 @@ func typingBigQueryAnnotateDateFunc(a *TypeAnnotator, expression *Expr) *Expr {
 	return a.annotateByArgs(expression, "this")
 }
 
-// typingBigQueryAnnotateMathFunctions: many BigQuery math functions such as CEIL, FLOOR etc
-// follow this return type convention:
-//
-//	+---------+---------+---------+------------+---------+
-//	|  INPUT  | INT64   | NUMERIC | BIGNUMERIC | FLOAT64 |
-//	+---------+---------+---------+------------+---------+
-//	|  OUTPUT | FLOAT64 | NUMERIC | BIGNUMERIC | FLOAT64 |
-//	+---------+---------+---------+------------+---------+
-func typingBigQueryAnnotateMathFunctions(a *TypeAnnotator, expression *Expr) *Expr {
+func typingBigQueryAnnotateDatetimeOrTimestampAdd(a *TypeAnnotator, expression *Expr) *Expr {
 	this := expression.This()
-
-	if annIsTypeSet(this, DataType_INTEGER_TYPES) {
-		a.setType(expression, DT_DOUBLE)
-	} else {
-		a.setType(expression, annT(this.Type()))
+	if this.IsTypeOf(DT_TIMESTAMPTZ) {
+		return a.setType(expression, DT_TIMESTAMPTZ)
 	}
-	return expression
+	if this.IsTypeOf(DT_DATE, DT_DATETIME, DT_TIMESTAMP) {
+		return a.setType(expression, DT_TIMESTAMP)
+	}
+	if expression.IsA(KTimestampAdd, KTimestampSub) {
+		return a.setType(expression, DT_TIMESTAMPTZ)
+	}
+	return a.setType(expression, DT_TIMESTAMP)
 }
 
-// typingBigQueryAnnotateSafeDivide:
-//
-//	+------------+------------+------------+-------------+---------+
-//	| INPUT      | INT64      | NUMERIC    | BIGNUMERIC  | FLOAT64 |
-//	+------------+------------+------------+-------------+---------+
-//	| INT64      | FLOAT64    | NUMERIC    | BIGNUMERIC  | FLOAT64 |
-//	| NUMERIC    | NUMERIC    | NUMERIC    | BIGNUMERIC  | FLOAT64 |
-//	| BIGNUMERIC | BIGNUMERIC | BIGNUMERIC | BIGNUMERIC  | FLOAT64 |
-//	| FLOAT64    | FLOAT64    | FLOAT64    | FLOAT64     | FLOAT64 |
-//	+------------+------------+------------+-------------+---------+
-func typingBigQueryAnnotateSafeDivide(a *TypeAnnotator, expression *Expr) *Expr {
-	if annIsTypeSet(expression.This(), DataType_INTEGER_TYPES) && annIsTypeSet(expression.Expression(), DataType_INTEGER_TYPES) {
-		return a.setType(expression, DT_DOUBLE)
+func typingBigQueryAnnotateIntPairAsDouble(a *TypeAnnotator, expression *Expr) *Expr {
+	typingBigQueryAnnotateByArgsWithCoerce(a, expression)
+	if expression.IsTypeOf(DT_NULL) || annIsTypeSet(expression, DataType_INTEGER_TYPES) {
+		a.setType(expression, DT_DOUBLE)
 	}
-
-	return typingBigQueryAnnotateByArgsWithCoerce(a, expression)
+	return expression
 }
 
 // typingBigQueryAnnotateByArgsWithCoerce:
@@ -90,6 +75,10 @@ func typingBigQueryAnnotateByArgsWithCoerce(a *TypeAnnotator, expression *Expr) 
 }
 
 func typingBigQueryAnnotateByArgsApproxTop(a *TypeAnnotator, expression *Expr) *Expr {
+	if expression.This().Type() == nil || expression.This().IsTypeOf(DT_UNKNOWN) {
+		a.setType(expression, DT_UNKNOWN)
+		return expression
+	}
 	structType := New(
 		KDataType,
 		"this", DT_STRUCT,
@@ -111,6 +100,20 @@ func typingBigQueryAnnotateConcat(a *TypeAnnotator, expression *Expr) *Expr {
 	}
 
 	return annotated
+}
+
+func typingBigQueryAllStructKind(node *Expr) bool {
+	stack := []*Expr{node}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n.IsA(KSetOperation) {
+			stack = append(stack, n.This().Unnest(), n.Expression().Unnest())
+		} else if !(n.IsA(KSelect) && func() string { s, _ := n.Arg("kind").(string); return s }() == "STRUCT") {
+			return false
+		}
+	}
+	return true
 }
 
 func typingBigQueryAnnotateArray(a *TypeAnnotator, expression *Expr) *Expr {
@@ -151,15 +154,23 @@ func typingBigQueryAnnotateArray(a *TypeAnnotator, expression *Expr) *Expr {
 				}
 			}
 		} else if unnested.IsA(KSetOperation) {
-			// Handle ARRAY(SELECT ... UNION ALL SELECT ...) - set operations
-
-			// Get all column types for the SetOperation
 			colTypes := a.getSetopColumnTypes(unnested)
-			// For ARRAY constructor, there should only be one projection
-			// https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/array_functions#array
-			if colTypes.Len() > 0 && len(unnested.Left().Selects()) > 0 {
-				firstColName := unnested.Left().Selects()[0].AliasOrName()
-				projectionType, _ = colTypes.Get(firstColName)
+			if len(colTypes) > 0 && typingBigQueryAllStructKind(unnested) {
+				var colDefs []*Expr
+				allKnown := true
+				for _, ct := range colTypes {
+					kexpr := annDataTypeBuild(ct.typ)
+					if kexpr == nil || kexpr.IsTypeOf(DT_UNKNOWN) {
+						allKnown = false
+						break
+					}
+					colDefs = append(colDefs, New(KColumnDef, "this", ToIdentifier(ct.name, nil), "kind", kexpr))
+				}
+				if allKnown {
+					projectionType = New(KDataType, "this", DT_STRUCT, "expressions", colDefs, "nested", true)
+				}
+			} else if len(colTypes) == 1 {
+				projectionType = colTypes[0].typ
 			}
 		}
 
@@ -180,6 +191,14 @@ func typingBigQueryAnnotateArray(a *TypeAnnotator, expression *Expr) *Expr {
 		}
 	}
 
+	if len(arrayArgs) > 0 {
+		firstType := arrayArgs[0].Type()
+		if firstType != nil && firstType.IsTypeOf(DT_STRUCT) && len(firstType.Expressions()) > 0 {
+			a.setType(expression, New(KDataType, "this", DT_ARRAY, "expressions", []*Expr{firstType.Copy()}, "nested", true))
+			return expression
+		}
+	}
+
 	return a.annotateByArgsFull(expression, false, true, "expressions")
 }
 
@@ -187,7 +206,7 @@ func typingBigQueryMetadata() ExprMetadataType {
 	m := typingMetadata("").copy()
 
 	m.annotators(
-		"typing/bigquery.py:199", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateMathFunctions(a, e) },
+		"typing/__init__.py:66", func(a *TypeAnnotator, e *Expr) { typingAnnotateIntAsDouble(a, e) },
 		KAvg,
 		KCeil,
 		KExp,
@@ -196,9 +215,10 @@ func typingBigQueryMetadata() ExprMetadataType {
 		KLog,
 		KRound,
 		KSqrt,
+		KTrunc,
 	)
 	m.annotators(
-		"typing/bigquery.py:212", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this") },
+		"typing/bigquery.py:262", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this") },
 		KArgMax,
 		KArgMin,
 		KGroupConcat,
@@ -224,7 +244,7 @@ func typingBigQueryMetadata() ExprMetadataType {
 		KTrim,
 		KUpper,
 	)
-	m.annotators("typing/bigquery.py:241", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateDateFunc(a, e) },
+	m.annotators("typing/bigquery.py:291", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateDateFunc(a, e) },
 		typingBigQueryDateFuncKinds...)
 	m.returns(
 		DT_BIGINT,
@@ -268,8 +288,6 @@ func typingBigQueryMetadata() ExprMetadataType {
 		KCorr,
 		KCosineDistance,
 		KCoth,
-		KCovarPop,
-		KCovarSamp,
 		KCsc,
 		KCsch,
 		KEuclideanDistance,
@@ -277,7 +295,10 @@ func typingBigQueryMetadata() ExprMetadataType {
 		KLaxFloat64,
 		KSec,
 		KSech,
+		KStX,
+		KStY,
 	)
+	m.returns(DT_GEOGRAPHY, KStGeogPoint)
 	m.returns(
 		DT_JSON,
 		KJSONArray,
@@ -311,7 +332,7 @@ func typingBigQueryMetadata() ExprMetadataType {
 		KUuid,
 	)
 	m.annotators(
-		"typing/bigquery.py:345", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateByArgsWithCoerce(a, e) },
+		"typing/bigquery.py:401", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateByArgsWithCoerce(a, e) },
 		KPercentileCont,
 		KSafeAdd,
 		KSafeDivide,
@@ -319,38 +340,57 @@ func typingBigQueryMetadata() ExprMetadataType {
 		KSafeSubtract,
 	)
 	m.annotators(
-		"typing/bigquery.py:355", func(a *TypeAnnotator, e *Expr) { a.annotateByArgsFull(e, false, true, "this") },
+		"typing/bigquery.py:411", func(a *TypeAnnotator, e *Expr) { a.annotateByArgsFull(e, false, true, "this") },
 		KApproxQuantiles,
 		KJSONExtractArray,
 		KRegexpExtractAll,
 		KSplit,
 	)
 	m.returns(DT_TIMESTAMPTZ, typingTIMESTAMP_EXPRESSIONS...)
-	m.annotators("typing/bigquery.py:364", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateByArgsApproxTop(a, e) }, KApproxTopK)
-	m.annotators("typing/bigquery.py:365", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateByArgsApproxTop(a, e) }, KApproxTopSum)
-	m.annotators("typing/bigquery.py:127", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateArray(a, e) }, KArray)
-	m.annotators("typing/bigquery.py:116", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateConcat(a, e) }, KConcat)
+	m.annotators(
+		"typing/bigquery.py:50", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateDatetimeOrTimestampAdd(a, e) },
+		KDatetimeAdd, KDatetimeSub, KTimestampAdd, KTimestampSub,
+	)
+	m.annotators("typing/bigquery.py:424", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateByArgsApproxTop(a, e) }, KApproxTopK)
+	m.annotators("typing/bigquery.py:425", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateByArgsApproxTop(a, e) }, KApproxTopSum)
+	m.annotators("typing/bigquery.py:155", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateArray(a, e) }, KArray)
+	m.annotators("typing/bigquery.py:428", func(a *TypeAnnotator, e *Expr) {
+		if e.This().IsTypeOf(DT_JSON) {
+			a.setType(e, annT(e.This().Type()))
+		} else {
+			a.annotateBracket(e)
+		}
+	}, KBracket)
+	m.annotators("typing/bigquery.py:129", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateConcat(a, e) }, KConcat)
 	m.returns(DT_DATE, KDateFromUnixDate)
-	m.annotators("typing/bigquery.py:370", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/bigquery.py:437", func(a *TypeAnnotator, e *Expr) {
+		if e.This().IsTypeOf(DT_JSON) && e.Expression().IsA(KIdentifier) {
+			a.setType(e, annT(e.This().Type()))
+		} else {
+			a.annotateDot(e)
+		}
+	}, KDot)
+	m.annotators("typing/bigquery.py:444", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, DataTypeBuild("ARRAY<TIMESTAMP>", MustDialect("bigquery"), false, true))
 	}, KGenerateTimestampArray)
-	m.annotators("typing/bigquery.py:375", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/bigquery.py:449", func(a *TypeAnnotator, e *Expr) {
 		if e.ArgB("to_json") {
 			a.setType(e, DT_JSON)
 		} else {
 			a.setType(e, DT_VARCHAR)
 		}
 	}, KJSONFormat)
-	m.annotators("typing/bigquery.py:380", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/bigquery.py:454", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, DataTypeBuild("ARRAY<VARCHAR>", MustDialect("bigquery"), false, true))
 	}, KJSONKeysAtDepth)
-	m.annotators("typing/bigquery.py:385", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/bigquery.py:459", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, DataTypeBuild("ARRAY<VARCHAR>", MustDialect("bigquery"), false, true))
 	}, KJSONValueArray)
 	m.returns(DT_BIGDECIMAL, KParseBignumeric)
 	m.returns(DT_DECIMAL, KParseNumeric)
-	m.annotators("typing/bigquery.py:391", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateSafeDivide(a, e) }, KSafeDivide)
-	m.annotators("typing/bigquery.py:393", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/bigquery.py:465", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateIntPairAsDouble(a, e) }, KPow)
+	m.annotators("typing/bigquery.py:466", func(a *TypeAnnotator, e *Expr) { typingBigQueryAnnotateIntPairAsDouble(a, e) }, KSafeDivide)
+	m.annotators("typing/bigquery.py:468", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, DataTypeBuild("ARRAY<BIGINT>", MustDialect("bigquery"), false, true))
 	}, KToCodePoints)
 

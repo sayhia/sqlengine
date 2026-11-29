@@ -3,6 +3,7 @@ package sqlengine
 import (
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Port of sqlglot/generators/presto.py (sqlglot v30.13.0).
@@ -53,13 +54,28 @@ func prestoInitcapSQL(g *Generator, e *Expr) string {
 	return "REGEXP_REPLACE(" + g.sqlKey(e, "this") + ", '" + regex + "', x -> UPPER(x[1]) || LOWER(x[2]))"
 }
 
-// prestoNoSortArray mirrors generators.presto._no_sort_array.
-func prestoNoSortArray(g *Generator, e *Expr) string {
-	var comparator any
-	if asc := e.ArgE("asc"); asc != nil && asc.Equal(Boolean(false)) {
-		comparator = "(a, b) -> CASE WHEN a < b THEN 1 WHEN a > b THEN -1 ELSE 0 END"
+// prestoArraySortSQL mirrors generators.presto._array_sort_sql.
+func prestoArraySortSQL(g *Generator, e *Expr) string {
+	if e.Expression() != nil {
+		return g.fn("ARRAY_SORT", e.Arg("this"), e.Arg("expression"))
 	}
-	return g.fn("ARRAY_SORT", e.Arg("this"), comparator)
+
+	// ARRAY_SORT puts NULLs last, so reversing it sorts descending with NULLs first
+	asc, hasNF, nf, ok := arraySortOrder(e)
+	if !ok {
+		asc, nf = true, true
+		hasNF = true
+	} else if !hasNF {
+		nf = true
+	}
+	if nf == asc {
+		g.unsupported("ARRAY_SORT can't sort ascending with NULLs first or descending with NULLs last")
+	}
+	sortSQL := g.fn("ARRAY_SORT", e.Arg("this"))
+	if asc {
+		return sortSQL
+	}
+	return g.fn("REVERSE", sortSQL)
 }
 
 // prestoSchemaSQL mirrors generators.presto._schema_sql.
@@ -264,7 +280,7 @@ func prestoExplodeToUnnestSQL(g *Generator, e *Expr) string {
 		explode.Replace(New(KExplode, "this", explode.This().Copy()))
 	}
 
-	return explodeToUnnestSQL(g, e)
+	return explodeToUnnestSQLOpts(g, e, g.s.SUPPORTS_LEFT_JOIN_UNNEST)
 }
 
 // prestoAmendExplodedColumnTable mirrors generators.presto.amend_exploded_column_table.
@@ -282,7 +298,7 @@ func prestoAmendExplodedColumnTable(expression *Expr) *Expr {
 
 			// When transpiling a LATERAL VIEW EXPLODE Spark query, the exploded fields may be qualified
 			// with the struct column, resulting in invalid Presto references that need to be amended
-			for column := range FindAllInScope(expression, KColumn) {
+			for column := range FindAllInScopeOpts(expression, true, KColumn) {
 				if pyLower(column.Text("db")) == oldTable {
 					column.Set("table", column.ArgE("db").Pop())
 				} else if pyLower(column.Text("table")) == oldTable {
@@ -332,9 +348,10 @@ func customizePrestoGenerator(d *Dialect) {
 	T[KArrayAny] = renameFunc("ANY_MATCH")
 	T[KArrayConcat] = renameFunc("CONCAT")
 	T[KArrayContains] = renameFunc("CONTAINS")
+	T[KArraySort] = prestoArraySortSQL
 	T[KArrayToString] = renameFunc("ARRAY_JOIN")
 	T[KArrayUniqueAgg] = renameFunc("SET_AGG")
-	T[KArraySlice] = renameFunc("SLICE")
+	T[KArraySlice] = arraySliceToSliceSQL
 	T[KAtTimeZone] = renameFunc("AT_TIMEZONE")
 	T[KBitwiseAnd] = func(g *Generator, e *Expr) string { return g.fn("BITWISE_AND", e.Arg("this"), e.Arg("expression")) }
 	T[KBitwiseLeftShift] = renameFunc("BITWISE_LEFT_SHIFT")
@@ -355,9 +372,6 @@ func customizePrestoGenerator(d *Dialect) {
 		return "CAST(DATE_FORMAT(" + g.sqlKey(e, "this") + ", " + g.d.S.DATEINT_FORMAT + ") AS INT)"
 	}
 	T[KDateSub] = prestoDateDeltaSQL("DATE_ADD", true)
-	T[KDayOfWeek] = func(g *Generator, e *Expr) string {
-		return "((" + g.fn("DAY_OF_WEEK", e.Arg("this")) + " % 7) + 1)"
-	}
 	T[KDayOfWeekIso] = renameFunc("DAY_OF_WEEK")
 	T[KDecode] = func(g *Generator, e *Expr) string { return encodeDecodeSQL(g, e, "FROM_UTF8", true) }
 	T[KDiToDate] = func(g *Generator, e *Expr) string {
@@ -399,11 +413,10 @@ func customizePrestoGenerator(d *Dialect) {
 		transformEliminateWindowClause,
 		transformEliminateQualify,
 		transformEliminateDistinctOn,
-		transformExplodeProjectionToUnnest(1),
+		transformExplodeProjectionToUnnestOpts(1, true),
 		transformEliminateSemiAndAntiJoins,
 		prestoAmendExplodedColumnTable,
 	}, nil)
-	T[KSortArray] = prestoNoSortArray
 	T[KSqlSecurityProperty] = func(g *Generator, e *Expr) string { return "SECURITY " + g.sql(e.Arg("this")) }
 	T[KStrPosition] = func(g *Generator, e *Expr) string {
 		return strpositionSQL(g, e, "STRPOS", false, true, true)
@@ -420,9 +433,6 @@ func customizePrestoGenerator(d *Dialect) {
 	T[KTimeStrToTime] = func(g *Generator, e *Expr) string { return timestrtotimeSQL(g, e, false) }
 	T[KTimeStrToUnix] = func(g *Generator, e *Expr) string {
 		return g.fn("TO_UNIXTIME", g.fn("DATE_PARSE", e.This(), g.d.S.TIME_FORMAT))
-	}
-	T[KTimeToStr] = func(g *Generator, e *Expr) string {
-		return g.fn("DATE_FORMAT", e.Arg("this"), prestoFmtArg(g.formatTime(e, nil, nil)))
 	}
 	T[KTimeToUnix] = renameFunc("TO_UNIXTIME")
 	T[KToChar] = func(g *Generator, e *Expr) string {
@@ -460,10 +470,15 @@ func customizePrestoGenerator(d *Dialect) {
 	T[KSubstring] = renameFunc("SUBSTR")
 
 	// methods
+	G.h.datatypeSQL = prestoDatatypeSQL
+	G.h.existsSQL = prestoExistsSQL
+	G.h.nativeDayofweekSQL = prestoNativeDayofweekSQL
 	G.h.extractSQL = prestoExtractSQL
+	G.methods[KAddMonths] = prestoAddmonthsSQL
 	G.methods[KJSONFormat] = prestoJSONFormatSQL
 	G.methods[KMD5] = prestoMD5SQL
 	G.methods[KSHA2] = prestoSHA2SQL
+	G.methods[KTimeToStr] = prestoTimetostrSQL
 	G.methods[KStrToUnix] = prestoStrToUnixSQL
 	G.h.bracketSQL = prestoBracketSQL
 	G.h.structSQL = prestoStructSQL
@@ -474,6 +489,80 @@ func customizePrestoGenerator(d *Dialect) {
 	G.h.deleteSQL = prestoDeleteSQL
 	G.methods[KJSONExtract] = prestoJSONExtractSQL
 	G.methods[KGroupConcat] = prestoGroupConcatSQL
+}
+
+// prestoDatatypeSQL mirrors PrestoGenerator.datatype_sql.
+func prestoDatatypeSQL(g *Generator, e *Expr) string {
+	if !g.s.SUPPORTS_TEMPORAL_PRECISION && e.Arg("this") != nil {
+		if dt, ok := e.Arg("this").(DType); ok && DataType_TEMPORAL_TYPES.Has(dt) {
+			if exprs := e.Expressions(); len(exprs) > 0 && exprs[0].Name() != "3" {
+				g.unsupported("Presto only supports millisecond precision for temporal types")
+			}
+			e.Set("expressions", nil)
+		}
+	}
+	return g.baseDatatypeSQL(e)
+}
+
+// prestoExistsSQL mirrors PrestoGenerator.exists_sql.
+func prestoExistsSQL(g *Generator, e *Expr) string {
+	if e.Expression() != nil {
+		return g.fn("ANY_MATCH", e.Arg("this"), e.Arg("expression"))
+	}
+	return g.baseExistsSQL(e)
+}
+
+// prestoNativeDayofweekSQL mirrors PrestoGenerator._native_dayofweek_sql.
+func prestoNativeDayofweekSQL(g *Generator, e *Expr) string {
+	// ISO Sunday is 7, so modulo 7 gives Sunday = 0.
+	return g.sql(New(KParen, "this", New(KMod, "this", New(KDayOfWeekIso, "this", e.This()), "expression", LiteralInt(7))))
+}
+
+// prestoAddmonthsSQL mirrors PrestoGenerator.addmonths_sql.
+func prestoAddmonthsSQL(g *Generator, e *Expr) string {
+	this := e.This()
+	if (this != nil && this.IsString()) || dhIsType(this, DataType_TEXT_TYPES.Items()...) {
+		this = New(KTimeStrToTime, "this", this)
+	}
+	if dhIsType(e, DT_DATE) && !dhIsType(this, DT_DATE) {
+		this = CastExpr(this, DT_DATE, true, nil)
+	}
+	added := New(KDateAdd, "this", this, "expression", e.Arg("expression"), "unit", VarChecked("MONTH"))
+	if !e.ArgB("preserve_end_of_month") {
+		return g.sql(added)
+	}
+
+	// Shift the original value by whole days to preserve its time of day.
+	eomShift := New(
+		KDateDiff,
+		"this", New(KLastDay, "this", added.Copy()),
+		"expression", CastExpr(this, DT_DATE, true, nil),
+		"unit", VarChecked("DAY"),
+	)
+	toEom := New(KDateAdd, "this", this.Copy(), "expression", eomShift, "unit", VarChecked("DAY"))
+	isEom := dhBinop(KEQ, New(KDay, "this", this.Copy()), New(KDay, "this", New(KLastDay, "this", this.Copy())))
+	return g.sql(New(KCase, "ifs", []*Expr{New(KIf, "this", isEom, "true", toEom)}, "default", added))
+}
+
+var (
+	prestoInverseJodaTimeTrieOnce sync.Once
+	prestoInverseJodaTimeTrie     *trie
+)
+
+// prestoTimetostrSQL mirrors PrestoGenerator.timetostr_sql.
+func prestoTimetostrSQL(g *Generator, e *Expr) string {
+	if e.ArgB("joda") {
+		presto := prototype("presto")
+		prestoInverseJodaTimeTrieOnce.Do(func() {
+			prestoInverseJodaTimeTrie = newTrieFromStrings(mapKeys(presto.S.INVERSE_JODA_TIME_MAPPING)...)
+		})
+		return g.fn(
+			"FORMAT_DATETIME",
+			e.Arg("this"),
+			prestoFmtArg(g.formatTime(e, presto.S.INVERSE_JODA_TIME_MAPPING, prestoInverseJodaTimeTrie)),
+		)
+	}
+	return g.fn("DATE_FORMAT", e.Arg("this"), prestoFmtArg(g.formatTime(e, nil, nil)))
 }
 
 // prestoExtractSQL mirrors PrestoGenerator.extract_sql.
@@ -634,8 +723,14 @@ func prestoStructSQL(g *Generator, e *Expr) string {
 
 // prestoIntervalSQL mirrors PrestoGenerator.interval_sql.
 func prestoIntervalSQL(g *Generator, e *Expr) string {
-	if e.This() != nil && strings.HasPrefix(pyUpper(e.Text("unit")), "WEEK") {
-		return "(" + e.This().Name() + " * INTERVAL '7' DAY)"
+	this := e.This()
+	if this != nil && strings.HasPrefix(pyUpper(e.Text("unit")), "WEEK") {
+		if !this.IsString() {
+			return "(" + g.sql(this) + " * INTERVAL '7' DAY)"
+		}
+		if _, err := strconv.ParseFloat(this.Name(), 64); err == nil {
+			return "(" + this.Name() + " * INTERVAL '7' DAY)"
+		}
 	}
 	return g.baseIntervalSQL(e)
 }

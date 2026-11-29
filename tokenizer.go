@@ -2,6 +2,7 @@ package sqlengine
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -38,10 +39,21 @@ func (t TokenType) Name() string {
 
 func (t TokenType) String() string { return "TokenType." + t.Name() }
 
+// quoteContinuationRe matches PostgreSQL quoted string continuations across newlines.
+var quoteContinuationRe = regexp.MustCompile(`^[ \t\f\v]*(?:--[^\r\n]*)?[\r\n](?:[ \t\f\v\r\n]|--[^\r\n]*[\r\n])*'`)
+
 // TokenError mirrors sqlglot.errors.TokenError.
-type TokenError struct{ Msg string }
+type TokenError struct {
+	Msg   string
+	Start int
+	End   int
+}
 
 func (e *TokenError) Error() string { return e.Msg }
+
+type numericEscapeSpec struct {
+	base, minDigits, maxDigits, maxValue int
+}
 
 // tokenizerConfig is the fully-resolved configuration of a tokenizer (TokenizerCore args).
 type tokenizerConfig struct {
@@ -54,10 +66,11 @@ type tokenizerConfig struct {
 	stringEscapes                    StrSet
 	byteStringEscapes                StrSet
 	identifierEscapes                StrSet
-	escapeFollowChars                StrSet
 	commands                         TokenSet
 	commandPrefixTokens              TokenSet
 	nestedComments                   bool
+	dashCommentRequiresBoundary      bool
+	commentsTerminateAtNewlineOnly   bool
 	hintStart                        string
 	tokensPrecedingHint              TokenSet
 	hasBitStrings                    bool
@@ -72,6 +85,12 @@ type tokenizerConfig struct {
 	numbersCanHaveDecimals           bool
 	identifiersCanStartWithDigit     bool
 	unescapedSequences               map[string]string
+	numericEscapes                   map[rune]numericEscapeSpec
+	dropUnknownEscapes               bool
+	numericEscapesAreBytes           bool
+	byteStringsAreBytes              bool
+	loneSurrogateReplacement         string
+	unquotedPathTerminators          StrSet
 	// identEscapes holds, per identifier delimiter, IDENTIFIER_ESCAPES plus the delimiter.
 	identEscapes map[string]StrSet
 	// kwText interns the KEYWORDS keys (token texts of keyword tokens).
@@ -101,10 +120,11 @@ func newTokenizerConfig(s *TokenizerSettings, d *DialectSettings) *tokenizerConf
 		stringEscapes:                    s._STRING_ESCAPES,
 		byteStringEscapes:                s._BYTE_STRING_ESCAPES,
 		identifierEscapes:                s._IDENTIFIER_ESCAPES,
-		escapeFollowChars:                s._ESCAPE_FOLLOW_CHARS,
 		commands:                         s.COMMANDS,
 		commandPrefixTokens:              s.COMMAND_PREFIX_TOKENS,
 		nestedComments:                   s.NESTED_COMMENTS,
+		dashCommentRequiresBoundary:      s.DASH_COMMENT_REQUIRES_BOUNDARY,
+		commentsTerminateAtNewlineOnly:   s.COMMENTS_TERMINATE_AT_NEWLINE_ONLY,
 		hintStart:                        s.HINT_START,
 		tokensPrecedingHint:              s.TOKENS_PRECEDING_HINT,
 		hasBitStrings:                    len(s.BIT_STRINGS) > 0,
@@ -115,6 +135,19 @@ func newTokenizerConfig(s *TokenizerSettings, d *DialectSettings) *tokenizerConf
 		heredocTagIsIdentifier:           s.HEREDOC_TAG_IS_IDENTIFIER,
 		heredocStringAlternative:         s.HEREDOC_STRING_ALTERNATIVE,
 		numbersCanHaveDecimals:           s.NUMBERS_CAN_HAVE_DECIMALS,
+		dropUnknownEscapes:               s.DROP_UNKNOWN_ESCAPES,
+		numericEscapesAreBytes:           s.NUMERIC_ESCAPES_ARE_BYTES,
+		loneSurrogateReplacement:         s.LONE_SURROGATE_REPLACEMENT,
+		unquotedPathTerminators:          s.UNQUOTED_PATH_TERMINATORS,
+	}
+	if len(s.NUMERIC_ESCAPES) > 0 {
+		c.numericEscapes = make(map[rune]numericEscapeSpec, len(s.NUMERIC_ESCAPES))
+		for k, v := range s.NUMERIC_ESCAPES {
+			rs := []rune(k)
+			if len(rs) == 1 && len(v) == 4 {
+				c.numericEscapes[rs[0]] = numericEscapeSpec{v[0], v[1], v[2], v[3]}
+			}
+		}
 	}
 	for k, v := range s.SINGLE_TOKENS {
 		r := []rune(k)
@@ -136,6 +169,7 @@ func newTokenizerConfig(s *TokenizerSettings, d *DialectSettings) *tokenizerConf
 		c.numbersCanBeUnderscoreSeparated = d.NUMBERS_CAN_BE_UNDERSCORE_SEPARATED
 		c.identifiersCanStartWithDigit = d.IDENTIFIERS_CAN_START_WITH_DIGIT
 		c.unescapedSequences = d.UNESCAPED_SEQUENCES
+		c.byteStringsAreBytes = d.BYTE_STRING_IS_BYTES_TYPE
 	}
 	c.keywordTrie = buildKeywordTrie(s)
 	c.identEscapes = map[string]StrSet{}
@@ -198,13 +232,19 @@ type tokenizerCore struct {
 	line          int
 	col           int
 	comments      []string
-	char          rune
-	end           bool
-	peek          rune
-	prevTokenLine int
+	char                  rune
+	end                   bool
+	peek                  rune
+	prevTokenLine         int
+	hasUnicodeIdentifiers bool
 }
 
-type tokenPanic struct{ msg string }
+type tokenPanic struct {
+	msg   string
+	exact bool
+	start int
+	end   int
+}
 
 var tokenizerPool = sync.Pool{New: func() any { return &tokenizerCore{} }}
 
@@ -247,6 +287,7 @@ func (t *tokenizerCore) reset() {
 	t.end = false
 	t.peek = noChar
 	t.prevTokenLine = -1
+	t.hasUnicodeIdentifiers = false
 }
 
 // tokenize mirrors TokenizerCore.tokenize.
@@ -281,6 +322,11 @@ func (t *tokenizerCore) tokenize(sql string) (tokens []*Token, err error) {
 
 	defer func() {
 		if r := recover(); r != nil {
+			if tp, ok := r.(tokenPanic); ok && tp.exact {
+				tokens = nil
+				err = &TokenError{Msg: tp.msg, Start: tp.start, End: tp.end}
+				return
+			}
 			start := t.current - 50
 			if start < 0 {
 				start = 0
@@ -294,15 +340,76 @@ func (t *tokenizerCore) tokenize(sql string) (tokens []*Token, err error) {
 				ctx = string(t.sql[start:end])
 			}
 			tokens = nil
-			err = &TokenError{Msg: fmt.Sprintf("Error tokenizing '%s'", ctx)}
+			err = &TokenError{Msg: fmt.Sprintf("Error tokenizing '%s'", ctx), Start: start, End: end}
 		}
 	}()
 
 	t.scan(false)
+	if t.hasUnicodeIdentifiers {
+		t.decodeUnicodeIdentifiers()
+	}
 	return t.tokens, nil
 }
 
-func (t *tokenizerCore) fail(msg string) { panic(tokenPanic{msg}) }
+func (t *tokenizerCore) fail(msg string) { panic(tokenPanic{msg: msg}) }
+
+func (t *tokenizerCore) failExact(msg string, start, end int) {
+	panic(tokenPanic{msg: msg, exact: true, start: start, end: end})
+}
+
+func isHexDigitRune(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+func (t *tokenizerCore) decodeUnicodeIdentifiers() {
+	tokens := t.tokens
+	out := make([]*Token, 0, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		token := tokens[i]
+		if token.Type != TK_UNICODE_IDENTIFIER {
+			out = append(out, token)
+			continue
+		}
+
+		escape := "\\"
+		var keyword *Token
+		if i+1 < len(tokens) {
+			keyword = tokens[i+1]
+		}
+		if keyword != nil && keyword.Type == TK_VAR && pyUpperEq(keyword.Text, "UESCAPE") {
+			var literal *Token
+			if i+2 < len(tokens) {
+				literal = tokens[i+2]
+			}
+			if literal == nil || (literal.Type != TK_STRING && literal.Type != TK_BYTE_STRING && literal.Type != TK_HEREDOC_STRING) {
+				t.failExact("UESCAPE must be followed by a string literal", int(keyword.Start), int(keyword.End)+1)
+			}
+			escape = literal.Text
+			last := literal
+			j := i + 3
+			for j < len(tokens) && tokens[j].Type == TK_UESCAPE {
+				last = tokens[j]
+				escape += last.Text
+				j++
+			}
+			escRunes := []rune(escape)
+			if len(escRunes) != 1 || !pyIsASCII(escape) || isHexDigitRune(escRunes[0]) || strings.ContainsRune("+'\" \t\n\r\v\f\x00", escRunes[0]) {
+				t.failExact("Invalid Unicode escape character", int(literal.Start), int(last.End)+1)
+			}
+			keyword.Type = TK_UESCAPE
+			literal.Type = TK_UESCAPE
+		}
+
+		decoded, err := decodeUnicodeEscapes(token.Text, escape, true)
+		if err != nil || decoded == "" || strings.ContainsRune(decoded, 0) {
+			t.failExact("Invalid Unicode identifier", int(token.Start), int(token.End)+1)
+		}
+		token.Text = decoded
+		token.Type = TK_IDENTIFIER
+		out = append(out, token)
+	}
+	t.tokens = out
+}
 
 func isDigitRune(r rune) bool { return r >= '0' && r <= '9' }
 
@@ -529,6 +636,20 @@ func (t *tokenizerCore) push(tt TokenType, txt string) {
 		last.Comments = append(last.Comments, t.comments...)
 		t.comments = nil
 	}
+	if len(t.tokens) > 0 && (len(t.comments) > 0 || len(t.tokens[len(t.tokens)-1].Comments) > 0) {
+		prev := t.tokens[len(t.tokens)-1]
+		if !t.commands.Has(prev.Type) {
+			kw := pyUpper(t.span(int(prev.Start), int(prev.End)+1) + " " + t.span(t.start, t.current))
+			if kwTT, ok := t.keywords[kw]; ok {
+				t.tokens = t.tokens[:len(t.tokens)-1]
+				prev.Comments = append(prev.Comments, t.comments...)
+				t.comments = prev.Comments
+				t.start = int(prev.Start)
+				tt = kwTT
+				txt = kw
+			}
+		}
+	}
 	comments := t.comments
 	if comments == nil {
 		comments = []string{}
@@ -626,13 +747,16 @@ func (t *tokenizerCore) scanKeywords() {
 			return
 		}
 		if prevSpace || singleToken || char == noChar {
-			t.advance(size-1, false)
-			w, ok := t.keywordText(word)
-			if !ok {
-				t.fail("KeyError")
+			if w, ok := t.keywordText(word); ok {
+				t.advance(size-1, false)
+				tt := t.keywords[w]
+				if tt == TK_STAGE_PATH || tt == TK_URI_START {
+					t.scanUnquotedPath(tt)
+				} else {
+					t.addS(tt, w)
+				}
+				return
 			}
-			t.addS(t.keywords[w], w)
-			return
 		}
 	}
 
@@ -698,6 +822,15 @@ func (t *tokenizerCore) scanComment(commentStart string) bool {
 	if !ok {
 		return false
 	}
+	if commentStart == "--" && t.dashCommentRequiresBoundary {
+		boundaryIdx := t.current + 1
+		if boundaryIdx < t.size {
+			bc := t.sql[boundaryIdx]
+			if !pyIsSpaceRune(bc) && bc >= 32 && bc != 127 {
+				return false
+			}
+		}
+	}
 	commentStartLine := t.line
 	commentStartSize := len([]rune(commentStart))
 
@@ -723,7 +856,8 @@ func (t *tokenizerCore) scanComment(commentStart string) bool {
 		t.comments = append(t.comments, pySlice(txt, commentStartSize, -commentEndSize+1))
 		t.advance(commentEndSize-1, false)
 	} else {
-		for !t.end && t.peek != '\n' && t.peek != '\r' {
+		terminatesAtCR := !t.commentsTerminateAtNewlineOnly
+		for !t.end && t.peek != '\n' && (!terminatesAtCR || t.peek != '\r') {
 			t.advance(1, true)
 		}
 		txt := []rune(t.text())
@@ -778,12 +912,8 @@ func pySlice(s []rune, a, b int) string {
 func (t *tokenizerCore) scanNumber() {
 	if t.char == '0' {
 		peek := asciiUpperRune(t.peek)
-		if peek == 'B' {
-			if t.hasBitStrings {
-				t.scanBits()
-			} else {
-				t.add0(TK_NUMBER)
-			}
+		if peek == 'B' && t.hasBitStrings {
+			t.scanBits()
 			return
 		} else if peek == 'X' {
 			if t.hasHexStrings {
@@ -822,10 +952,10 @@ func (t *tokenizerCore) scanNumber() {
 			} else {
 				break
 			}
-		} else if asciiUpperRune(t.peek) == 'E' && scientific == 0 {
+		} else if asciiUpperRune(t.peek) == 'E' && scientific == 0 && !(t.numbersCanBeUnderscoreSeparated && t.current+1 < t.size && t.sql[t.current+1] == '_') {
 			scientific++
 			t.advance(1, false)
-		} else if t.peek == '_' && t.numbersCanBeUnderscoreSeparated {
+		} else if t.peek == '_' && t.numbersCanBeUnderscoreSeparated && isDigitRune(t.char) && t.current+1 < t.size && isDigitRune(t.sql[t.current+1]) {
 			isUnderscoreSeparated = true
 			t.advance(1, false)
 		} else if t.peek != noChar && pyIsIdentifierRune(t.peek) {
@@ -955,12 +1085,18 @@ func (t *tokenizerCore) scanString(start string) bool {
 	tokenType := TK_STRING
 	base := 0
 	var end string
+	escapes := t.stringEscapes
 
 	if e, ok := t.quotes[start]; ok {
 		end = e
 	} else if f, ok := t.formatStrings[start]; ok {
 		end, tokenType = f.end, f.tokenType
 		switch tokenType {
+		case TK_UNICODE_IDENTIFIER:
+			t.hasUnicodeIdentifiers = true
+			escapes = newStrSet(end)
+		case TK_BYTE_STRING:
+			escapes = t.byteStringEscapes
 		case TK_HEX_STRING:
 			base = 16
 		case TK_BIT_STRING:
@@ -971,7 +1107,7 @@ func (t *tokenizerCore) scanString(start string) bool {
 			if runeString(t.char) == end {
 				tag = ""
 			} else {
-				tag = t.extractString(end, nil, true, !t.heredocTagIsIdentifier)
+				tag = t.extractString(end, nil, true, !t.heredocTagIsIdentifier, false)
 			}
 			if tag != "" && t.heredocTagIsIdentifier && (t.end || pyIsDigit(tag) || strings.IndexFunc(tag, pyIsSpaceRune) >= 0) {
 				if !t.end {
@@ -988,11 +1124,9 @@ func (t *tokenizerCore) scanString(start string) bool {
 	}
 
 	t.advance(len([]rune(start)), false)
-	escapes := t.stringEscapes
-	if tokenType == TK_BYTE_STRING {
-		escapes = t.byteStringEscapes
-	}
-	text := t.extractString(end, escapes, tokenType == TK_RAW_STRING, true)
+	rawString := tokenType == TK_RAW_STRING || tokenType == TK_NATIONAL_RAW_STRING || tokenType == TK_HEREDOC_STRING
+	bytesLiteral := tokenType == TK_BYTE_STRING && t.byteStringsAreBytes
+	text := t.extractString(end, escapes, rawString, true, bytesLiteral)
 
 	if base != 0 && text != "" {
 		if !pyIntParse(text, base) {
@@ -1000,6 +1134,31 @@ func (t *tokenizerCore) scanString(start string) bool {
 		}
 	}
 	t.addS(tokenType, text)
+	if t.hasUnicodeIdentifiers &&
+		(tokenType == TK_STRING || tokenType == TK_BYTE_STRING) &&
+		len(t.tokens) >= 3 &&
+		t.tokens[len(t.tokens)-3].Type == TK_UNICODE_IDENTIFIER &&
+		t.tokens[len(t.tokens)-2].Type == TK_VAR &&
+		pyUpperEq(t.tokens[len(t.tokens)-2].Text, "UESCAPE") {
+		for {
+			tail := t.span(t.current, t.size)
+			loc := quoteContinuationRe.FindStringIndex(tail)
+			if loc == nil {
+				break
+			}
+			matchEnd := t.current + len([]rune(tail[:loc[1]]))
+			for t.current < matchEnd {
+				t.advance(1, false)
+				if t.char == '-' {
+					t.start = t.current - 1
+					t.scanComment("--")
+				}
+			}
+			t.start = t.current - 1
+			t.advance(1, false)
+			t.addS(TK_UESCAPE, t.extractString("'", escapes, false, true, false))
+		}
+	}
 	return true
 }
 
@@ -1010,8 +1169,20 @@ func (t *tokenizerCore) scanIdentifier(identifierEnd string) {
 		escapes = t.identifierEscapes.Clone()
 		escapes[identifierEnd] = struct{}{}
 	}
-	text := t.extractString(identifierEnd, escapes, false, true)
+	text := t.extractString(identifierEnd, escapes, false, true, false)
 	t.addS(TK_IDENTIFIER, text)
+}
+
+func (t *tokenizerCore) scanUnquotedPath(tt TokenType) {
+	for t.peek != noChar && !pyIsSpaceRune(t.peek) && !t.unquotedPathTerminators.Has(runeString(t.peek)) {
+		t.advance(1, true)
+	}
+	text := t.text()
+	if text == "@" {
+		t.addS(TK_PARAMETER, text)
+	} else {
+		t.addS(tt, text)
+	}
 }
 
 func (t *tokenizerCore) scanVar() {
@@ -1036,7 +1207,137 @@ func (t *tokenizerCore) scanVar() {
 	t.add0(tt)
 }
 
-func (t *tokenizerCore) extractString(delimiter string, escapes StrSet, rawString bool, raiseUnmatched bool) string {
+func hexVal(r rune) int {
+	switch {
+	case r >= '0' && r <= '9':
+		return int(r - '0')
+	case r >= 'a' && r <= 'f':
+		return int(r-'a') + 10
+	case r >= 'A' && r <= 'F':
+		return int(r-'A') + 10
+	default:
+		return 16
+	}
+}
+
+func isOctalRune(r rune) bool { return r >= '0' && r <= '7' }
+
+func (t *tokenizerCore) readNumericEscape(start, base, minDigits, maxDigits, maxValue int) (int, int) {
+	value := 0
+	end := start
+	limit := start + maxDigits
+	if limit > t.size {
+		limit = t.size
+	}
+	for end < limit {
+		digit := hexVal(t.sql[end])
+		if digit >= base || value*base+digit > maxValue {
+			break
+		}
+		value = value*base + digit
+		end++
+	}
+	if end-start >= minDigits {
+		return value, end
+	}
+	return -1, end
+}
+
+func (t *tokenizerCore) readByteEscape(pos int) (int, int) {
+	if pos+1 >= t.size {
+		return -1, pos
+	}
+	peek := t.sql[pos+1]
+	isOctal := isOctalRune(peek)
+	key := peek
+	if isOctal {
+		key = '0'
+	}
+	spec, ok := t.numericEscapes[key]
+	if !ok || (spec.base != 8 && spec.maxValue > 0xFF) {
+		return -1, pos
+	}
+	startPos := pos + 2
+	if isOctal {
+		startPos = pos + 1
+	}
+	value, end := t.readNumericEscape(startPos, spec.base, spec.minDigits, spec.maxDigits, spec.maxValue)
+	if value >= 0 {
+		value &= 0xFF
+	}
+	return value, end
+}
+
+func (t *tokenizerCore) scanNumericEscape() string {
+	start := t.current
+	peek := t.peek
+	isOctal := isOctalRune(peek)
+	key := peek
+	if isOctal {
+		key = '0'
+	}
+	spec, ok := t.numericEscapes[key]
+	if !ok {
+		return ""
+	}
+	startPos := start + 1
+	if isOctal {
+		startPos = start
+	}
+	value, end := t.readNumericEscape(startPos, spec.base, spec.minDigits, spec.maxDigits, spec.maxValue)
+
+	isByte := t.numericEscapesAreBytes && (spec.base == 8 || spec.maxValue <= 0xFF)
+	if isByte && value >= 0 {
+		value &= 0xFF
+	}
+
+	if value >= 0xD800 && value <= 0xDFFF {
+		low, lowEnd := -1, end
+		if value <= 0xDBFF && end+1 < t.size && t.sql[end] == '\\' && t.sql[end+1] == peek {
+			low, lowEnd = t.readNumericEscape(end+2, spec.base, spec.minDigits, spec.maxDigits, spec.maxValue)
+		}
+		if low >= 0xDC00 && low <= 0xDFFF {
+			value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00)
+			end = lowEnd
+		} else if t.loneSurrogateReplacement != "" && end < t.size {
+			t.advance(end-start+1, false)
+			return t.loneSurrogateReplacement
+		} else {
+			value = -1
+		}
+	}
+
+	if isByte && value >= 0xC2 && value <= 0xF4 {
+		run := []byte{byte(value)}
+		runEnd := end
+		byteCount := 4
+		if value < 0xE0 {
+			byteCount = 2
+		} else if value < 0xF0 {
+			byteCount = 3
+		}
+		for len(run) < byteCount && runEnd < t.size && t.sql[runEnd] == '\\' {
+			b, bEnd := t.readByteEscape(runEnd)
+			if b < 0x80 || b > 0xBF {
+				break
+			}
+			run = append(run, byte(b))
+			runEnd = bEnd
+		}
+		if len(run) == byteCount && utf8.Valid(run) && runEnd < t.size {
+			t.advance(runEnd-start+1, false)
+			return string(run)
+		}
+	}
+
+	if value >= 0 && end < t.size {
+		t.advance(end-start+1, false)
+		return string(rune(value))
+	}
+	return ""
+}
+
+func (t *tokenizerCore) extractString(delimiter string, escapes StrSet, rawString bool, raiseUnmatched bool, bytesLiteral bool) string {
 	var text strings.Builder
 	delim := []rune(delimiter)
 	delimSize := len(delim)
@@ -1082,27 +1383,55 @@ func (t *tokenizerCore) extractString(delimiter string, escapes StrSet, rawStrin
 			} else {
 				t.peek = sql[t.current]
 			}
-			return t.span(pos, endPos)
+			res := t.span(pos, endPos)
+			if bytesLiteral {
+				res = utf8ToLatin1(res)
+			}
+			return res
 		}
 	}
 
 	for {
-		if !rawString && len(t.unescapedSequences) > 0 && t.peek != noChar && escapes.Has(runeString(t.char)) {
+		backslashEscape := !rawString && t.char == '\\' && escapes.Has("\\")
+
+		if backslashEscape && len(t.numericEscapes) > 0 {
+			if decoded := t.scanNumericEscape(); decoded != "" {
+				text.WriteString(decoded)
+				continue
+			}
+		}
+
+		if !rawString && len(t.unescapedSequences) > 0 && escapes.Has(runeString(t.char)) && t.current+1 < t.size {
 			if seq, ok := t.unescapedSequences[runeString(t.char)+runeString(t.peek)]; ok {
-				t.advance(2, false)
+				if t.peek == '\n' || t.peek == '\r' {
+					t.advance(1, false)
+					t.advance(1, false)
+				} else {
+					t.advance(2, false)
+				}
 				text.WriteString(seq)
 				continue
 			}
 		}
 
-		isValidCustomEscape := len(t.escapeFollowChars) > 0 && t.char == '\\' && !t.escapeFollowChars.Has(runeStr(t.peek))
+		if backslashEscape && t.dropUnknownEscapes && t.current+1 < t.size {
+			peek := t.peek
+			t.advance(1, false)
+			t.advance(1, false)
+			if bytesLiteral {
+				text.WriteString(utf8ToLatin1(runeString(peek)))
+			} else {
+				text.WriteRune(peek)
+			}
+			continue
+		}
 
 		escapedDelimiter := runeStr(t.peek) == delimiter ||
 			(delimSize > 1 && t.peek == delim[0] && t.quotesHas(runeStr(t.peek)))
 
 		if (t.stringEscapesAllowedInRawStrings || !rawString) &&
 			escapes.Has(runeStr(t.char)) &&
-			(escapedDelimiter || escapes.Has(runeStr(t.peek)) || isValidCustomEscape) &&
+			(escapedDelimiter || escapes.Has(runeStr(t.peek))) &&
 			(!t.quotesHas(runeStr(t.char)) || t.char == t.peek) {
 			if escapedDelimiter {
 				if !rawString {
@@ -1110,8 +1439,6 @@ func (t *tokenizerCore) extractString(delimiter string, escapes StrSet, rawStrin
 				} else {
 					text.WriteString(runeStr(t.char) + runeStr(t.peek))
 				}
-			} else if isValidCustomEscape && t.char != t.peek {
-				text.WriteString(runeStr(t.peek))
 			} else {
 				text.WriteString(runeStr(t.char) + runeStr(t.peek))
 			}
@@ -1135,7 +1462,11 @@ func (t *tokenizerCore) extractString(delimiter string, escapes StrSet, rawStrin
 			}
 			current := t.current - 1
 			t.advance(1, true)
-			text.WriteString(t.span(current, t.current-1))
+			chunk := t.span(current, t.current-1)
+			if bytesLiteral {
+				chunk = utf8ToLatin1(chunk)
+			}
+			text.WriteString(chunk)
 		}
 	}
 	return text.String()

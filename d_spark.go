@@ -55,6 +55,15 @@ func sparkBuildDateadd(args []*Expr, d *Dialect) *Expr {
 func customizeSparkParser(d *Dialect) {
 	P := d.P
 
+	P.STRING_AGG_DEFAULT_SEPARATOR_SET = true
+	dowFn := func(args []*Expr) *Expr {
+		return New(KDayOfWeek, "this", New(KTsOrDsToDate, "this", seqGet(args, 0)))
+	}
+	P.EXTRACT_FUNCTIONS = map[string]func([]*Expr) *Expr{
+		"DAYOFWEEK": dowFn,
+		"DOW":       dowFn,
+	}
+
 	P.SET_PARSERS["VAR"] = func(p *Parser) *Expr { return p.parseSetItemAssignment("VARIABLE") }
 	P.SET_PARSERS["VARIABLE"] = func(p *Parser) *Expr { return p.parseSetItemAssignment("VARIABLE") }
 
@@ -87,7 +96,6 @@ func customizeSparkParser(d *Dialect) {
 	F["DATEDIFF"] = sparkBuildDatediff
 	F["DATE_DIFF"] = sparkBuildDatediff
 	F["JSON_OBJECT_KEYS"] = fromArgList(KJSONKeys)
-	F["LISTAGG"] = fromArgList(KGroupConcat)
 	F["TIMESTAMP_LTZ"] = spark2BuildAsCast("TIMESTAMP_LTZ")
 	F["TIMESTAMP_NTZ"] = spark2BuildAsCast("TIMESTAMP_NTZ")
 	F["TRY_ELEMENT_AT"] = func(args []*Expr, d *Dialect) *Expr {
@@ -104,12 +112,26 @@ func customizeSparkParser(d *Dialect) {
 
 	P.PLACEHOLDER_PARSERS[TK_L_BRACE] = sparkParseQueryParameter
 
+	P.FUNCTION_PARSERS["LISTAGG"] = func(p *Parser) *Expr { return p.parseStringAgg() }
 	P.FUNCTION_PARSERS["SUBSTR"] = func(p *Parser) *Expr { return p.parseSubstring() }
 
-	P.STATEMENT_PARSERS[TK_DECLARE] = func(p *Parser) *Expr { return p.parseDeclare() }
-
+	P.h.parseSubstring = sparkParseSubstring
+	P.h.parseFieldDef = sparkParseFieldDef
 	P.h.parseGeneratedAsIdentity = sparkParseGeneratedAsIdentity
 	P.h.parsePivotAggregation = sparkParsePivotAggregation
+}
+
+// sparkParseSubstring mirrors SparkParser._parse_substring.
+func sparkParseSubstring(p *Parser) *Expr {
+	result := p.baseParseSubstring()
+	result.Set("zero_start", true)
+	return result
+}
+
+// sparkParseFieldDef mirrors SparkParser._parse_field_def.
+func sparkParseFieldDef(p *Parser) *Expr {
+	// ALTER TABLE ... ADD COLUMNS (a.b INT) adds field b to the struct column a
+	return p.parseColumnDef(p.parseColumnOps(p.parseField(true, nil, false)), true)
 }
 
 // sparkParseQueryParameter mirrors SparkParser._parse_query_parameter.
@@ -174,22 +196,53 @@ func sparkDateaddSQL(g *Generator, e *Expr) string {
 	return this
 }
 
-// sparkGroupconcatSQL mirrors generators.spark._groupconcat_sql.
+// sparkGroupconcatSQL mirrors SparkGenerator.groupconcat_sql.
 func sparkGroupconcatSQL(g *Generator, e *Expr) string {
-	if g.d.Version[0] < 4 {
-		separator := e.ArgE("separator")
-		if separator == nil {
-			separator = LiteralString("")
-		}
-		expr := New(
-			KArrayToString,
-			"this", New(KArrayAgg, "this", e.This()),
-			"expression", separator,
-		)
-		return g.sql(expr)
+	if versionGTE(g.d.Version, g.s.LISTAGG_MIN_VERSION) {
+		return groupconcatSQL(g, e, "LISTAGG", ",", true, false)
 	}
 
-	return groupconcatSQL(g, e, "LISTAGG", ",", true, false)
+	this := e.This()
+	if this.IsA(KLimit) || (e.Parent().IsA(KFilter, KWindow) && e.ArgKey() == "this") {
+		g.unsupported("Cannot emulate LISTAGG with LIMIT, FILTER or OVER")
+		return groupconcatSQL(g, e, "LISTAGG", ",", true, false)
+	}
+
+	var values *Expr
+	if this.IsA(KOrder) {
+		orderExprs := this.Expressions()
+		if len(orderExprs) != 1 || this.This().IsA(KDistinct) {
+			g.unsupported("Cannot emulate ordered LISTAGG with multiple sort keys or DISTINCT")
+			return groupconcatSQL(g, e, "LISTAGG", ",", true, false)
+		}
+		value, key := this.This(), orderExprs[0]
+		asc := !key.ArgB("desc")
+		fields := []*Expr{
+			genEAlias(key.This(), "sort_key"),
+			genEAlias(value, "value"),
+		}
+		if key.ArgB("nulls_first") != asc {
+			// SORT_ARRAY treats NULL as the smallest key within a struct.
+			fields = append([]*Expr{dhBinop(KIs, key.This(), New(KNull))}, fields...)
+		}
+		row := New(KIf, "this", dhBinop(KIs, value, New(KNull)), "true", New(KNull), "false", New(KStruct, "expressions", fields))
+		values = New(KDot, "this", dhFunc("SORT_ARRAY", New(KArrayAgg, "this", row), Boolean(asc)), "expression", ToIdentifier("value", nil))
+	} else {
+		values = New(KArrayAgg, "this", this)
+	}
+
+	if !e.ArgB("empty_string_on_empty") {
+		values = New(KNullif, "this", values, "expression", New(KArray))
+	}
+
+	separator := e.ArgE("separator")
+	if separator == nil {
+		separator = LiteralString(",")
+	}
+	if e.ArgB("null_separator_is_empty") && !separator.IsString() {
+		separator = New(KCoalesce, "this", separator, "expressions", []*Expr{LiteralString("")})
+	}
+	return g.fn("ARRAY_JOIN", values, separator)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -201,9 +254,6 @@ func customizeSparkGenerator(d *Dialect) {
 
 	T[KArrayConstructCompact] = func(g *Generator, e *Expr) string {
 		return g.fn("ARRAY_COMPACT", g.fn("ARRAY", dhExprsToAny(e.Expressions())...))
-	}
-	T[KArrayInsert] = func(g *Generator, e *Expr) string {
-		return g.fn("ARRAY_INSERT", e.Arg("this"), e.Arg("position"), e.Arg("expression"))
 	}
 	T[KArrayAppend] = arrayAppendSQL("ARRAY_APPEND", false)
 	T[KArrayPrepend] = arrayAppendSQL("ARRAY_PREPEND", false)
@@ -222,7 +272,6 @@ func customizeSparkGenerator(d *Dialect) {
 	T[KDateFromUnixDate] = renameFunc("DATE_FROM_UNIX_DATE")
 	T[KDatetimeAdd] = dateDeltaToBinaryIntervalOp(false)
 	T[KDatetimeSub] = dateDeltaToBinaryIntervalOp(false)
-	T[KGroupConcat] = sparkGroupconcatSQL
 	T[KEndsWith] = renameFunc("ENDSWITH")
 	T[KJSONKeys] = renameFunc("JSON_OBJECT_KEYS")
 	T[KPartitionedByProperty] = func(g *Generator, e *Expr) string {
@@ -237,6 +286,12 @@ func customizeSparkGenerator(d *Dialect) {
 	T[KSafeMultiply] = renameFunc("TRY_MULTIPLY")
 	T[KSafeSubtract] = renameFunc("TRY_SUBTRACT")
 	T[KStartsWith] = renameFunc("STARTSWITH")
+	T[KStabilityProperty] = func(g *Generator, e *Expr) string {
+		if e.Name() == "IMMUTABLE" {
+			return "DETERMINISTIC"
+		}
+		return "NOT DETERMINISTIC"
+	}
 	T[KTimeAdd] = dateDeltaToBinaryIntervalOp(false)
 	T[KTimeSub] = dateDeltaToBinaryIntervalOp(false)
 	T[KTsOrDsAdd] = sparkDateaddSQL
@@ -257,15 +312,36 @@ func customizeSparkGenerator(d *Dialect) {
 
 	M := d.G.methods
 	M[KDateDiff] = sparkDatediffSQL
+	M[KGroupConcat] = sparkGroupconcatSQL
 	M[KReadParquet] = sparkReadparquetSQL
 
 	h := &d.G.h
+	h.dateaddSQL = sparkDateaddMethodSQL
+	h.arrayinsertSQL = sparkArrayinsertSQL
 	h.ignorenullsSQL = sparkIgnorenullsSQL
 	h.bracketSQL = sparkBracketSQL
 	h.computedcolumnconstraintSQL = sparkComputedcolumnconstraintSQL
 	h.anyvalueSQL = sparkAnyvalueSQL
 	h.placeholderSQL = sparkPlaceholderSQL
 	h.ifblockSQL = sparkIfblockSQL
+}
+
+// sparkDateaddMethodSQL mirrors SparkGenerator.dateadd_sql.
+func sparkDateaddMethodSQL(g *Generator, e *Expr) string {
+	unit := pyUpper(e.Text("unit"))
+	if unit == "HOUR" || unit == "MINUTE" || unit == "SECOND" || unit == "MILLISECOND" || unit == "MICROSECOND" {
+		amount := e.Expression()
+		if e.IsA(KDateSub) && amount != nil {
+			amount = New(KNeg, "this", amount.Copy())
+		}
+		return g.fn("TIMESTAMPADD", unitToVar(e, "DAY"), amount, e.Arg("this"))
+	}
+	return spark2DateaddSQL(g, e)
+}
+
+// sparkArrayinsertSQL mirrors SparkGenerator.arrayinsert_sql.
+func sparkArrayinsertSQL(g *Generator, e *Expr, _ int) string {
+	return g.baseArrayinsertSQL(e, 1)
 }
 
 // sparkIgnorenullsSQL mirrors SparkGenerator.ignorenulls_sql.

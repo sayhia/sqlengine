@@ -1,6 +1,9 @@
 package sqlengine
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 // Port of sqlglot/dialects/presto.py and sqlglot/parsers/presto.py (sqlglot v30.13.0).
 // The generator (sqlglot/generators/presto.py) lives in d_presto_generator.go.
@@ -37,6 +40,14 @@ func prestoBuildApproxPercentile(args []*Expr, _ *Dialect) *Expr {
 	return FromArgList(KApproxQuantile, args)
 }
 
+// prestoBuildDateTrunc mirrors parsers.presto._build_date_trunc.
+func prestoBuildDateTrunc(args []*Expr, d *Dialect) *Expr {
+	// Presto/Trino DATE_TRUNC returns the type of its input
+	trunc := dateTruncToTime(args, d)
+	trunc.Set("input_type_preserved", true)
+	return trunc
+}
+
 // prestoBuildFromUnixtime mirrors parsers.presto._build_from_unixtime.
 func prestoBuildFromUnixtime(args []*Expr, _ *Dialect) *Expr {
 	if len(args) == 3 {
@@ -52,6 +63,64 @@ func prestoBuildFromUnixtime(args []*Expr, _ *Dialect) *Expr {
 	}
 
 	return FromArgList(KUnixToTime, args)
+}
+
+var (
+	prestoJodaTimeTrieOnce sync.Once
+	prestoJodaTimeTrie     *trie
+)
+
+// prestoJodaFieldsAllMapped mirrors matching JODA_FIELD_RE tokens against Presto.JODA_TIME_MAPPING.
+func prestoJodaFieldsAllMapped(s string, mapping map[string]string) bool {
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "ss.SSS") {
+			if _, ok := mapping["ss.SSS"]; !ok {
+				return false
+			}
+			i += len("ss.SSS")
+			continue
+		}
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			j := i + 1
+			for j < len(s) && s[j] == c {
+				j++
+			}
+			if _, ok := mapping[s[i:j]]; !ok {
+				return false
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return true
+}
+
+// prestoBuildFormatDatetime mirrors parsers.presto._build_format_datetime.
+func prestoBuildFormatDatetime(args []*Expr, d *Dialect) *Expr {
+	presto := prototype("presto")
+	fmtExpr := seqGet(args, 1)
+
+	// Formats with quoted text, a literal % or a field without a mapping are left as is
+	if len(args) != 2 ||
+		fmtExpr == nil || !fmtExpr.IsString() || fmtExpr.Name() == "" ||
+		strings.Contains(fmtExpr.Name(), "'") ||
+		strings.Contains(fmtExpr.Name(), "%") ||
+		!prestoJodaFieldsAllMapped(fmtExpr.Name(), presto.S.JODA_TIME_MAPPING) {
+		return New(KAnonymous, "this", "FORMAT_DATETIME", "expressions", args)
+	}
+
+	prestoJodaTimeTrieOnce.Do(func() {
+		prestoJodaTimeTrie = newTrieFromStrings(mapKeys(presto.S.JODA_TIME_MAPPING)...)
+	})
+	ft, _ := formatTime(fmtExpr.Name(), presto.S.JODA_TIME_MAPPING, prestoJodaTimeTrie)
+	return New(
+		KTimeToStr,
+		"this", seqGet(args, 0),
+		"format", LiteralString(ft),
+		"joda", true,
+	)
 }
 
 // prestoTeradataTimeMapping mirrors Teradata.TIME_MAPPING (the Teradata dialect is not ported;
@@ -102,6 +171,7 @@ func customizePrestoParser(d *Dialect) {
 	F["ARBITRARY"] = fromArgList(KAnyValue)
 	F["APPROX_DISTINCT"] = fromArgList(KApproxDistinct)
 	F["APPROX_PERCENTILE"] = prestoBuildApproxPercentile
+	F["ARRAY_SORT"] = func(args []*Expr, _ *Dialect) *Expr { return buildArraySortNullsLast(args) }
 	F["BITWISE_AND"] = binaryFromFunction(KBitwiseAnd)
 	F["BITWISE_NOT"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KBitwiseNot, "this", seqGet(args, 0))
@@ -118,7 +188,7 @@ func customizePrestoParser(d *Dialect) {
 	}
 	F["DATE_FORMAT"] = buildFormattedTime(KTimeToStr, "", nil)
 	F["DATE_PARSE"] = buildFormattedTime(KStrToTime, "", nil)
-	F["DATE_TRUNC"] = dateTruncToTime
+	F["DATE_TRUNC"] = prestoBuildDateTrunc
 	F["DAY_OF_WEEK"] = fromArgList(KDayOfWeekIso)
 	F["DOW"] = fromArgList(KDayOfWeekIso)
 	F["DOY"] = fromArgList(KDayOfYear)
@@ -128,6 +198,7 @@ func customizePrestoParser(d *Dialect) {
 			"this", seqGet(args, 0), "expressions", []*Expr{seqGet(args, 1)}, "offset", 1, "safe", true,
 		)
 	}
+	F["FORMAT_DATETIME"] = prestoBuildFormatDatetime
 	F["FROM_HEX"] = fromArgList(KUnhex)
 	F["FROM_UNIXTIME"] = prestoBuildFromUnixtime
 	F["FROM_UTF8"] = func(args []*Expr, _ *Dialect) *Expr {
@@ -166,13 +237,22 @@ func customizePrestoParser(d *Dialect) {
 			"this", seqGet(args, 0), "substr", seqGet(args, 1), "occurrence", seqGet(args, 2),
 		)
 	}
-	F["SLICE"] = fromArgList(KArraySlice)
+	F["SLICE"] = func(args []*Expr, _ *Dialect) *Expr {
+		return New(
+			KArraySlice,
+			"this", seqGet(args, 0),
+			"start", seqGet(args, 1),
+			"end", seqGet(args, 2),
+			"is_length", true,
+		)
+	}
 	F["TO_CHAR"] = prestoBuildToChar
 	F["TO_UNIXTIME"] = fromArgList(KTimeToUnix)
 	F["TO_UTF8"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KEncode, "this", seqGet(args, 0), "charset", LiteralString("utf-8"))
 	}
 	F["MD5"] = fromArgList(KMD5Digest)
+	F["SHA1"] = fromArgList(KSHA1Digest)
 	F["SHA256"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KSHA2Digest, "this", seqGet(args, 0), "length", LiteralInt(256))
 	}

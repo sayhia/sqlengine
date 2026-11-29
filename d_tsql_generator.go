@@ -8,9 +8,20 @@ import (
 
 // tsqlDATE_PART_UNMAPPING mirrors generators/tsql.py DATE_PART_UNMAPPING.
 var tsqlDATE_PART_UNMAPPING = map[string]string{
+	"ISOWEEK":         "ISO_WEEK",
 	"WEEKISO":         "ISO_WEEK",
 	"DAYOFWEEK":       "WEEKDAY",
 	"TIMEZONE_MINUTE": "TZOFFSET",
+}
+
+var tsqlSetOpModifiers = []string{"limit", "offset", "order", "for_", "options"}
+
+func tsqlSHA2SQL(g *Generator, e *Expr) string {
+	length := "256"
+	if e.HasArgKey("length") {
+		length = dhPyStr(e.Arg("length"))
+	}
+	return g.fn("HASHBYTES", LiteralString("SHA2_"+length), e.Arg("this"))
 }
 
 // tsqlBIT_TYPES mirrors generators/tsql.py BIT_TYPES (exact classes).
@@ -41,7 +52,7 @@ func tsqlFormatSQL(g *Generator, e *Expr) string {
 // tsqlStringAggSQL mirrors generators/tsql.py _string_agg_sql.
 func tsqlStringAggSQL(g *Generator, e *Expr) string {
 	this := e.This()
-	distinct := e.Find(KDistinct)
+	distinct := FindInScope(e, KDistinct)
 	if distinct != nil {
 		// exp.Distinct can appear below an exp.Order or an exp.GroupConcat expression
 		g.unsupported("T-SQL STRING_AGG doesn't support DISTINCT.")
@@ -69,7 +80,7 @@ func tsqlStringAggSQL(g *Generator, e *Expr) string {
 func QualifyDerivedTableOutputsTSQL(expression *Expr) *Expr {
 	alias := expression.ArgE("alias")
 
-	if expression.IsA(KCTE, KSubquery) && alias.IsA(KTableAlias) && len(alias.ArgL("columns")) == 0 {
+	if expression.IsA(KCTE, KSubquery) && alias.IsA(KTableAlias) && len(alias.ArgL("columns")) == 0 && expression.This().IsA(KQuery) {
 		// We keep track of the unaliased column projection indexes instead of the expressions
 		// themselves, because the latter are going to be replaced by new nodes when the aliases
 		// are added and hence we won't be able to reach these newly added Alias parents
@@ -114,7 +125,13 @@ func tsqlCheckSelectsAttr(query *Expr) {
 
 // tsqlJSONExtractSQL mirrors generators/tsql.py _json_extract_sql.
 func tsqlJSONExtractSQL(g *Generator, e *Expr) string {
+	if e.IsA(KJSONExtractScalar) && e.ArgB("scalar_only") {
+		return g.fn("JSON_VALUE", e.Arg("this"), e.Arg("expression"))
+	}
 	jsonQuery := g.fn("JSON_QUERY", e.Arg("this"), e.Arg("expression"))
+	if e.ArgB("json_query") {
+		return jsonQuery
+	}
 	jsonValue := g.fn("JSON_VALUE", e.Arg("this"), e.Arg("expression"))
 	return g.fn("ISNULL", jsonQuery, jsonValue)
 }
@@ -175,13 +192,15 @@ func customizeTSQLGenerator(d *Dialect) {
 	T[KArrayToString] = renameFunc("STRING_AGG")
 	T[KAutoIncrementColumnConstraint] = func(g *Generator, e *Expr) string { return "IDENTITY" }
 	T[KCeil] = renameFunc("CEILING")
-	T[KChr] = renameFunc("CHAR")
+	T[KChr] = func(g *Generator, e *Expr) string { return g.chrSQL(e, "CHAR") }
 	T[KDateAdd] = dateDeltaSQL("DATEADD", false)
 	T[KCTE] = transformPreprocess([]func(*Expr) *Expr{QualifyDerivedTableOutputsTSQL}, nil)
 	T[KCurrentDate] = renameFunc("GETDATE")
 	T[KCurrentTimestamp] = renameFunc("GETDATE")
 	T[KCurrentTimestampLTZ] = renameFunc("SYSDATETIMEOFFSET")
 	T[KDateStrToDate] = datestrtodateSQL
+	T[KDay] = removeTsOrDsToDate(nil)
+	T[KFilter] = noFilterSQL
 	T[KGeneratedAsIdentityColumnConstraint] = generatedasidentitycolumnconstraintSQL
 	T[KGroupConcat] = tsqlStringAggSQL
 	T[KIf] = renameFunc("IIF")
@@ -192,6 +211,7 @@ func customizeTSQLGenerator(d *Dialect) {
 	T[KMax] = maxOrGreatest
 	T[KMD5] = func(g *Generator, e *Expr) string { return g.fn("HASHBYTES", LiteralString("MD5"), e.Arg("this")) }
 	T[KMin] = minOrLeast
+	T[KMonth] = removeTsOrDsToDate(nil)
 	T[KNumberToStr] = tsqlFormatSQL
 	T[KRepeat] = renameFunc("REPLICATE")
 	T[KCurrentSchema] = renameFunc("SCHEMA_NAME")
@@ -208,13 +228,8 @@ func customizeTSQLGenerator(d *Dialect) {
 	T[KSubquery] = transformPreprocess([]func(*Expr) *Expr{QualifyDerivedTableOutputsTSQL}, nil)
 	T[KSHA] = func(g *Generator, e *Expr) string { return g.fn("HASHBYTES", LiteralString("SHA1"), e.Arg("this")) }
 	T[KSHA1Digest] = func(g *Generator, e *Expr) string { return g.fn("HASHBYTES", LiteralString("SHA1"), e.Arg("this")) }
-	T[KSHA2] = func(g *Generator, e *Expr) string {
-		length := "256"
-		if e.HasArgKey("length") {
-			length = dhPyStr(e.Arg("length"))
-		}
-		return g.fn("HASHBYTES", LiteralString("SHA2_"+length), e.Arg("this"))
-	}
+	T[KSHA2] = tsqlSHA2SQL
+	T[KSHA2Digest] = tsqlSHA2SQL
 	T[KTemporaryProperty] = func(g *Generator, e *Expr) string { return "" }
 	T[KTimeStrToTime] = tsqlTimestrtotimeSQL
 	T[KTimeToStr] = tsqlFormatSQL
@@ -231,7 +246,9 @@ func customizeTSQLGenerator(d *Dialect) {
 		return g.fn("ROUND", e.Arg("this"), decimals, LiteralInt(1))
 	}
 	T[KUuid] = func(g *Generator, e *Expr) string { return "NEWID()" }
+	T[KYear] = removeTsOrDsToDate(nil)
 	T[KDateFromParts] = renameFunc("DATEFROMPARTS")
+	T[KDayOfYear] = func(g *Generator, e *Expr) string { return g.fn("DATEPART", "DAYOFYEAR", e.Arg("this")) }
 
 	G.h.scopeResolution = tsqlScopeResolution
 	G.h.selectSQL = tsqlSelectSQL
@@ -266,6 +283,11 @@ func customizeTSQLGenerator(d *Dialect) {
 	G.h.executesqlSQL = tsqlExecutesqlSQL
 
 	M := G.methods
+	M[KDateTrunc] = tsqlDatetruncSQL
+	M[KCountIf] = tsqlCountifSQL
+	M[KUnion] = tsqlSetOperations
+	M[KIntersect] = tsqlSetOperations
+	M[KExcept] = tsqlSetOperations
 	M[KSplitPart] = tsqlSplitpartSQL
 	M[KTimeFromParts] = tsqlTimefrompartsSQL
 	M[KTimestampFromParts] = tsqlTimestampfrompartsSQL
@@ -284,8 +306,90 @@ func tsqlScopeResolution(g *Generator, rhs string, scopeName string) string {
 	return scopeName + "::" + rhs
 }
 
+func tsqlDatetruncSQL(g *Generator, e *Expr) string {
+	g.warnUnsupportedArg(e, "zone", "")
+	g.warnUnsupportedArg(e, "century_from_zero", "")
+	unitExpr := e.ArgE("unit")
+	var unit *Expr
+	if unitExpr.IsA(KWeekStart) {
+		name := g.weekstartName(unitExpr)
+		if pyUpper(unitExpr.Name()) == "MONDAY" {
+			name = "ISO_WEEK"
+		}
+		unit = VarExpr(name)
+	} else {
+		if unitExpr != nil && unitExpr.IsString() && (pyUpper(unitExpr.Name()) == "WEEK_OF_MONTH" || pyUpper(unitExpr.Name()) == "WEEK_OF_YEAR") {
+			g.unsupported("Unexpected interval unit: " + unitExpr.Name())
+		}
+		unit = unitToVar(e, "DAY")
+		if unit.IsA(KVar) && pyUpper(unit.Name()) == "ISOWEEK" {
+			unit = VarExpr("ISO_WEEK")
+		}
+	}
+	return g.fn("DATETRUNC", unit, e.This())
+}
+
 // tsqlSelectSQL mirrors TSQLGenerator.select_sql.
 func tsqlSelectSQL(g *Generator, e *Expr) string {
+	tsqlPrepareLimitOffset(e)
+
+	if e.Parent().IsA(KSetOperation) && e.ArgE("limit").IsA(KFetch) {
+		return g.sql(SelectExpr(Star()).SelectFrom(e.QuerySubquery("_l_0", false), false))
+	}
+
+	return g.baseSelectSQL(e)
+}
+
+func tsqlSetOperations(g *Generator, e *Expr) string {
+	limit := e.ArgE("limit")
+	offset := e.ArgE("offset")
+	order := e.ArgE("order")
+
+	wrapOrder := false
+	if order != nil {
+		rawSelects := e.Selects()
+		selects := make([]*Expr, len(rawSelects))
+		for i, s := range rawSelects {
+			selects[i] = s.Unalias().Unnest()
+		}
+		for _, ordered := range order.Expressions() {
+			this := ordered.This().Unnest()
+			if this.IsInt() {
+				continue
+			}
+			desc := ordered.ArgB("desc")
+			nullsFirst := ordered.ArgB("nulls_first")
+			emulateNullOrdering := (desc && nullsFirst) || (!desc && !nullsFirst)
+			inSelects := false
+			for _, s := range selects {
+				if this.Equal(s) {
+					inSelects = true
+					break
+				}
+			}
+			if emulateNullOrdering || (!this.IsA(KColumn) && !inSelects) {
+				wrapOrder = true
+				break
+			}
+		}
+	}
+
+	if wrapOrder || (limit.IsA(KLimit) && offset == nil) || (order == nil && (offset != nil || limit.IsA(KFetch))) {
+		sel := g.moveCtesToTopLevel(SelectExpr(Star()).SelectFrom(SubqueryExpr(e, "_l_0", false), false))
+		for _, arg := range tsqlSetOpModifiers {
+			if val := e.Arg(arg); truthy(val) {
+				e.Set(arg, nil)
+				sel.Set(arg, val)
+			}
+		}
+		return g.sql(sel)
+	}
+
+	tsqlPrepareLimitOffset(e)
+	return g.setOperations(e)
+}
+
+func tsqlPrepareLimitOffset(e *Expr) {
 	limit := e.ArgE("limit")
 	offset := e.ArgE("offset")
 
@@ -304,14 +408,12 @@ func tsqlSelectSQL(g *Generator, e *Expr) string {
 			e.QueryOrderBy([]*Expr{SelectExpr(Null()).QuerySubquery(nil, true)}, true, false)
 		}
 
-		if limit.IsA(KLimit) {
+		if limit.IsA(KLimit) && !exprIsLimitAll(limit) {
 			// TOP and OFFSET can't be combined, we need use FETCH instead of TOP
 			// we replace here because otherwise TOP would be generated in select_sql
 			limit.Replace(New(KFetch, "direction", "FIRST", "count", limit.Expression()))
 		}
 	}
-
-	return g.baseSelectSQL(e)
 }
 
 // tsqlConvertSQL mirrors TSQLGenerator.convert_sql.
@@ -372,13 +474,42 @@ func tsqlSplitpartSQL(g *Generator, e *Expr) string {
 
 // tsqlExtractSQL mirrors TSQLGenerator.extract_sql.
 func tsqlExtractSQL(g *Generator, e *Expr) string {
-	part := e.This()
-	var name any = part
-	if v, ok := tsqlDATE_PART_UNMAPPING[pyUpper(part.Name())]; ok && v != "" {
-		name = v
+	if e.ArgB("uses_session_timezone") && e.Expression().IsTypeOf(DT_TIMESTAMPTZ) {
+		g.unsupported("Extracting " + pyUpper(e.This().Name()) + " from TIMESTAMPTZ depends on the source session time zone. Use AT TIME ZONE on the input to make the time zone explicit.")
 	}
 
-	return g.fn("DATEPART", name, e.Arg("expression"))
+	var result *Expr
+	if e.ArgB("zero_based_dow") {
+		// The earliest SQL Server date was a Monday, so the dividend is always positive.
+		days := New(
+			KDateDiff,
+			"this", CastExpr(e.Expression(), DT_DATE, true, g.d),
+			"expression", LiteralString("00010101"),
+			"unit", VarExpr("DAY"),
+		)
+		result = New(KMod, "this", New(KAdd, "this", days, "expression", LiteralInt(1)), "expression", LiteralInt(7))
+	} else {
+		part := e.This()
+		name := ""
+		if !e.ArgB("date_part") || part.IsA(KVar, KLiteral) {
+			name = pyUpper(part.Name())
+		}
+		if name != "DOY" {
+			var mapped any = part
+			if v, ok := tsqlDATE_PART_UNMAPPING[name]; ok && v != "" {
+				mapped = v
+			}
+			return g.fn("DATEPART", mapped, e.Expression())
+		}
+		result = New(KDayOfYear, "this", e.Expression().Copy())
+	}
+
+	if e.Type() != nil && !e.IsTypeOf(DT_INT, DT_UNKNOWN) {
+		result = CastExpr(result, e.Type(), false, nil)
+	} else if result.IsA(KMod) {
+		result = ParenExpr(result, false)
+	}
+	return g.sql(result)
 }
 
 // tsqlTimefrompartsSQL mirrors TSQLGenerator.timefromparts_sql.
@@ -446,10 +577,19 @@ func tsqlBooleanSQL(g *Generator, e *Expr) string {
 
 // tsqlIsSQL mirrors TSQLGenerator.is_sql.
 func tsqlIsSQL(g *Generator, e *Expr) string {
+	negate := e.ArgB("negate")
 	if e.Expression().IsA(KBoolean) {
-		return g.binary(e, "=")
+		op := "="
+		if negate {
+			op = "<>"
+		}
+		return g.binary(e, op)
 	}
-	return g.binary(e, "IS")
+	op := "IS"
+	if negate {
+		op = "IS NOT"
+	}
+	return g.binary(e, op)
 }
 
 // tsqlCreateableSQL mirrors TSQLGenerator.createable_sql.
@@ -762,17 +902,23 @@ func tsqlPartitionSQL(g *Generator, e *Expr) string {
 
 // tsqlAlterSQL mirrors TSQLGenerator.alter_sql.
 func tsqlAlterSQL(g *Generator, e *Expr) string {
-	action := seqGet(e.ArgL("actions"), 0)
-	if action.IsA(KAlterRename) {
-		return "EXEC sp_rename '" + g.sql(e.Arg("this")) + "', '" + action.This().Name() + "'"
+	actions := e.ArgL("actions")
+	if len(actions) == 1 && actions[0].IsA(KAlterRename) {
+		return "EXEC sp_rename " + g.sql(LiteralString(g.sql(e.Arg("this")))) + ", " + g.sql(LiteralString(actions[0].This().Name()))
 	}
 	return g.baseAlterSQL(e)
+}
+
+func tsqlCountifSQL(g *Generator, e *Expr) string {
+	return g.fn("COUNT", New(KIf, "this", e.This(), "true", LiteralInt(1), "false", Null()))
 }
 
 // tsqlDropSQL mirrors TSQLGenerator.drop_sql.
 func tsqlDropSQL(g *Generator, e *Expr) string {
 	if s, ok := e.Arg("kind").(string); ok && s == "VIEW" {
-		e.This().Set("catalog", nil)
+		for _, table := range e.ArgL("tables") {
+			table.Set("catalog", nil)
+		}
 	}
 	return g.baseDropSQL(e)
 }

@@ -8,6 +8,8 @@ import (
 
 // Port of sqlglot/generators/postgres.py (PostgresGenerator).
 
+const postgresRegexpFullMatchMetachars = `\|*+?{}()[].^$%_`
+
 // postgresDateDiffFactor mirrors generators.postgres.DATE_DIFF_FACTOR.
 var postgresDateDiffFactor = map[string]string{
 	"MICROSECOND": " * 1000000",
@@ -16,6 +18,17 @@ var postgresDateDiffFactor = map[string]string{
 	"MINUTE":      " / 60",
 	"HOUR":        " / 3600",
 	"DAY":         " / 86400",
+}
+
+var postgresDateDiffBoundaryUnits = map[string]bool{
+	"MICROSECOND": true,
+	"MILLISECOND": true,
+	"SECOND":      true,
+	"MINUTE":      true,
+	"HOUR":        true,
+	"MONTH":       true,
+	"QUARTER":     true,
+	"YEAR":        true,
 }
 
 // postgresOptStr maps an Optional[str] result ("" = None) to a g.fn argument.
@@ -33,24 +46,49 @@ func postgresDateAddSQL(kind string) GenFunc {
 			expression = tsOrDsAddCast(expression)
 		}
 
-		this := g.sqlKey(expression, "this")
+		this := expression.This()
 		unit := expression.Arg("unit")
 
 		e := g.simplifyUnlessLiteral(expression.Expression())
+		var interval *Expr
 		if e.IsA(KInterval) {
-			return this + " " + kind + " " + g.sql(e)
-		} else if e.IsA(KLiteral) {
-			e.Set("is_string", true)
-		} else if e.IsNumber() {
-			e = LiteralString(chunkDPyNumberStr(e))
+			interval = e
+		} else if e.IsNumber() || e.IsString() {
+			var s string
+			if e.IsString() {
+				s = e.ThisS()
+			} else {
+				s = chunkDPyNumberStr(e)
+			}
+			interval = New(KInterval, "this", LiteralString(s), "unit", unit)
 		} else {
 			one := LiteralInt(1)
-			intervalTimesValue := dhBinop(KMul, New(KInterval, "this", one, "unit", unit), e)
-			return this + " " + kind + " " + g.sql(intervalTimesValue)
+			interval = dhBinop(KMul, New(KInterval, "this", one, "unit", unit), e)
 		}
 
-		return this + " " + kind + " " + g.sql(New(KInterval, "this", e, "unit", unit))
+		op := KSub
+		if kind == "+" {
+			op = KAdd
+		}
+		return dateDeltaToBinarySQL(g, expression, dhBinop(op, this, interval))
 	}
+}
+
+// postgresDayMonthYearSQL mirrors generators.postgres._day_month_year_sql.
+func postgresDayMonthYearSQL(g *Generator, expression *Expr) string {
+	this := expression.This()
+	value := this
+	if this.IsA(KTsOrDsToDate) {
+		value = this.This()
+	}
+
+	if dhIsType(value, DataType_INTEGER_TYPES.Items()...) {
+		if defaultDate := this.ArgE("default_date"); defaultDate != nil {
+			this = dhBinop(KAdd, CastExpr(defaultDate, DT_DATE, true, nil), value)
+		}
+	}
+
+	return g.sql(New(KExtract, "this", VarChecked(expression.Kind().SQLName()), "expression", this))
 }
 
 // postgresDateDiffSQL mirrors generators.postgres._date_diff_sql.
@@ -71,6 +109,14 @@ func postgresDateDiffSQL(g *Generator, expression *Expr) string {
 
 	end := "CAST(" + g.sqlKey(expression, "this") + " AS TIMESTAMP)"
 	start := "CAST(" + g.sqlKey(expression, "expression") + " AS TIMESTAMP)"
+
+	// The arithmetic below counts complete units between the operands, whereas dialects that set
+	// date_part_boundary count unit boundary crossings, so the operands are truncated down to the
+	// unit to make the two coincide. WEEK is left out: its start day differs across dialects
+	if expression.ArgB("date_part_boundary") && postgresDateDiffBoundaryUnits[unit] {
+		end = g.fn("DATE_TRUNC", LiteralString(unit), end)
+		start = g.fn("DATE_TRUNC", LiteralString(unit), start)
+	}
 
 	if hasFactor {
 		return "CAST(EXTRACT(epoch FROM " + end + " - " + start + ")" + factor + " AS BIGINT)"
@@ -200,6 +246,17 @@ func postgresSerialToGenerated(expression *Expr) *Expr {
 // postgresJSONExtractSQL mirrors generators.postgres._json_extract_sql(name, op).
 func postgresJSONExtractSQL(name, op string) GenFunc {
 	return func(g *Generator, expression *Expr) string {
+		path := expression.Expression()
+		// Single non-literal segment: render as infix, not JSON_EXTRACT_PATH[_TEXT] (jsonb-unsafe).
+		if !path.IsA(KJSONPath, KVariadic) && len(expression.Expressions()) == 0 {
+			return arrowJSONExtractSQLOp(g, expression, op)
+		}
+
+		// JSON_EXTRACT_PATH requires a key, so use an empty variadic array for the root path
+		if len(path.Expressions()) == 1 && path.Expressions()[0].IsA(KJSONPathRoot) {
+			expression.Set("expression", New(KVariadic, "this", LiteralString("{}")))
+		}
+
 		if expression.ArgB("only_json_types") {
 			return jsonExtractSegments(name, false, op)(g, expression)
 		}
@@ -268,6 +325,19 @@ func postgresRoundSQL(g *Generator, expression *Expr) string {
 	return g.fn("ROUND", this, decimals)
 }
 
+// postgresLeftRightSQL mirrors generators.postgres._left_right_sql.
+func postgresLeftRightSQL(g *Generator, expression *Expr) string {
+	length := expression.Expression()
+
+	// Postgres drops characters from the other end for a negative length,
+	// so clamp it to 0 to return an empty string instead
+	if expression.ArgB("negative_length_returns_empty") {
+		length = New(KIf, "this", dhBinop(KLT, length, LiteralInt(0)), "true", LiteralInt(0), "false", length)
+	}
+
+	return g.fn(expression.Kind().SQLName(), expression.This(), length)
+}
+
 func customizePostgresGenerator(d *Dialect) {
 	G := d.G
 
@@ -285,6 +355,11 @@ func customizePostgresGenerator(d *Dialect) {
 
 	T := G.TRANSFORMS
 	delete(T, KCommentColumnConstraint)
+	delete(T, KJSONObjectAgg)
+	delete(T, KCurrentTimestamp)
+	delete(T, KJSONBContains)
+	delete(T, KRegexpLike)
+	delete(T, KVariance)
 
 	T[KAnyValue] = postgresVersionedAnyvalueSQL
 	T[KArrayConcat] = arrayConcatSQL("ARRAY_CAT")
@@ -296,14 +371,20 @@ func customizePostgresGenerator(d *Dialect) {
 	T[KBitwiseXor] = func(g *Generator, e *Expr) string { return g.binary(e, "#") }
 	T[KBitwiseXorAgg] = renameFunc("BIT_XOR")
 	T[KColumnDef] = transformPreprocess([]func(*Expr) *Expr{postgresAutoIncrementToSerial, postgresSerialToGenerated}, nil)
+	T[KConvertToCharset] = func(g *Generator, e *Expr) string {
+		return g.fn("CONVERT", e.Arg("this"), e.Arg("source"), e.Arg("dest"))
+	}
 	T[KCurrentDate] = noParenCurrentDateSQL
-	T[KCurrentTimestamp] = func(g *Generator, e *Expr) string { return "CURRENT_TIMESTAMP" }
 	T[KCurrentUser] = func(g *Generator, e *Expr) string { return "CURRENT_USER" }
 	T[KCurrentVersion] = renameFunc("VERSION")
 	T[KDateAdd] = postgresDateAddSQL("+")
 	T[KDateDiff] = postgresDateDiffSQL
+	T[KDateFromParts] = renameFunc("MAKE_DATE")
 	T[KDateStrToDate] = datestrtodateSQL
 	T[KDateSub] = postgresDateAddSQL("-")
+	T[KDatetimeAdd] = postgresDateAddSQL("+")
+	T[KDatetimeSub] = postgresDateAddSQL("-")
+	T[KDay] = postgresDayMonthYearSQL
 	T[KExplode] = renameFunc("UNNEST")
 	T[KExplodingGenerateSeries] = renameFunc("GENERATE_SERIES")
 	T[KGenerateSeries] = generateSeriesSQL("GENERATE_SERIES", "")
@@ -317,9 +398,8 @@ func customizePostgresGenerator(d *Dialect) {
 	}
 	T[KJSONExtract] = postgresJSONExtractSQL("JSON_EXTRACT_PATH", "->")
 	T[KJSONExtractScalar] = postgresJSONExtractSQL("JSON_EXTRACT_PATH_TEXT", "->>")
-	T[KJSONBExtract] = func(g *Generator, e *Expr) string { return g.binary(e, "#>") }
-	T[KJSONBExtractScalar] = func(g *Generator, e *Expr) string { return g.binary(e, "#>>") }
-	T[KJSONBContains] = func(g *Generator, e *Expr) string { return g.binary(e, "?") }
+	T[KJSONBExtract] = func(g *Generator, e *Expr) string { return arrowJSONExtractSQLOp(g, e, "#>") }
+	T[KJSONBExtractScalar] = func(g *Generator, e *Expr) string { return arrowJSONExtractSQLOp(g, e, "#>>") }
 	T[KParseJSON] = func(g *Generator, e *Expr) string {
 		return g.sql(CastExpr(e.This(), DT_JSON, true, nil))
 	}
@@ -327,12 +407,14 @@ func customizePostgresGenerator(d *Dialect) {
 	T[KJSONPathRoot] = func(g *Generator, e *Expr) string { return "" }
 	T[KJSONPathSubscript] = func(g *Generator, e *Expr) string { return g.jsonPathPart(e.Arg("this")) }
 	T[KLastDay] = noLastDaySQL
+	T[KLeft] = postgresLeftRightSQL
 	T[KLogicalOr] = renameFunc("BOOL_OR")
 	T[KLogicalAnd] = renameFunc("BOOL_AND")
 	T[KMax] = maxOrGreatest
 	T[KMapFromEntries] = noMapFromEntriesSQL
 	T[KMin] = minOrLeast
 	T[KMerge] = mergeWithoutTargetSQL
+	T[KMonth] = postgresDayMonthYearSQL
 	T[KPartitionedByProperty] = func(g *Generator, e *Expr) string {
 		return "PARTITION BY " + g.sqlKey(e, "this")
 	}
@@ -340,25 +422,31 @@ func customizePostgresGenerator(d *Dialect) {
 	T[KPercentileDisc] = transformPreprocess([]func(*Expr) *Expr{transformAddWithinGroupForPercentiles}, nil)
 	T[KPivot] = noPivotSQL
 	T[KRand] = renameFunc("RANDOM")
-	T[KRegexpLike] = func(g *Generator, e *Expr) string { return g.binary(e, "~") }
 	T[KRegexpILike] = func(g *Generator, e *Expr) string { return g.binary(e, "~*") }
 	T[KRegexpReplace] = func(g *Generator, e *Expr) string {
+		replacement := e.ArgE("replacement")
+		if replacement == nil {
+			replacement = LiteralString("")
+		}
 		return g.fn(
 			"REGEXP_REPLACE",
 			e.Arg("this"),
 			e.Arg("expression"),
-			e.ArgE("replacement"),
+			replacement,
 			e.ArgE("position"),
 			e.ArgE("occurrence"),
 			regexpReplaceGlobalModifier(e),
 		)
 	}
+	T[KRight] = postgresLeftRightSQL
 	T[KRound] = postgresRoundSQL
 	T[KSelect] = transformPreprocess([]func(*Expr) *Expr{
 		transformEliminateSemiAndAntiJoins,
 		transformEliminateQualify,
 	}, nil)
-	T[KSHA2] = sha256SQL
+	T[KSHA2] = func(g *Generator, e *Expr) string {
+		return g.fn("ENCODE", sha256SQL(g, e), LiteralString("hex"))
+	}
 	T[KSHA2Digest] = sha2DigestSQL
 	T[KStrPosition] = func(g *Generator, e *Expr) string {
 		return strpositionSQL(g, e, "POSITION", false, false, true)
@@ -374,6 +462,8 @@ func customizePostgresGenerator(d *Dialect) {
 	T[KTimeFromParts] = renameFunc("MAKE_TIME")
 	T[KTimestampFromParts] = renameFunc("MAKE_TIMESTAMP")
 	T[KTimestampTrunc] = timestamptruncSQL("DATE_TRUNC", true)
+	T[KTimestampAdd] = postgresDateAddSQL("+")
+	T[KTimestampSub] = postgresDateAddSQL("-")
 	T[KTimeStrToTime] = func(g *Generator, e *Expr) string { return timestrtotimeSQL(g, e, false) }
 	T[KTimeToStr] = func(g *Generator, e *Expr) string {
 		return g.fn("TO_CHAR", e.Arg("this"), postgresOptStr(g.formatTime(e, nil, nil)))
@@ -393,17 +483,24 @@ func customizePostgresGenerator(d *Dialect) {
 		return g.fn("DATE_PART", LiteralString("epoch"), e.Arg("this"))
 	}
 	T[KVariancePop] = renameFunc("VAR_POP")
-	T[KVariance] = renameFunc("VAR_SAMP")
 	T[KXor] = boolXorSQL
+	T[KYear] = postgresDayMonthYearSQL
 	T[KUnicode] = renameFunc("ASCII")
 	// exp.UnixToTime appears twice in the Python dict literal; the later entry wins.
 	T[KUnixToTime] = postgresUnixToTimeSQL
 	T[KLevenshtein] = postgresLevenshteinSQL
-	T[KJSONObjectAgg] = renameFunc("JSON_OBJECT_AGG")
 	T[KJSONBObjectAgg] = renameFunc("JSONB_OBJECT_AGG")
 	T[KCountIf] = countIfToSum
+	T[KFileFormatProperty] = func(g *Generator, e *Expr) string { return "USING " + g.sqlKey(e, "this") }
+	T[KTableSpaceProperty] = func(g *Generator, e *Expr) string { return "TABLESPACE " + g.sqlKey(e, "this") }
 
 	// <key>_sql method overrides
+	G.h.withProperties = postgresWithProperties
+	G.h.arraysizeSQL = postgresArraysizeSQL
+	G.h.starSQL = postgresStarSQL
+	G.h.nativeDayofweekSQL = postgresNativeDayofweekSQL
+	G.h.extractSQL = postgresExtractSQL
+	G.h.bytestringSQL = postgresBytestringSQL
 	G.h.lateralSQL = postgresLateralSQL
 	G.h.columndefSQL = postgresColumndefSQL
 	G.h.unnestSQL = postgresUnnestSQL
@@ -415,16 +512,126 @@ func customizePostgresGenerator(d *Dialect) {
 	G.h.computedcolumnconstraintSQL = postgresComputedcolumnconstraintSQL
 	G.h.ignorenullsSQL = postgresIgnorenullsSQL
 	G.h.respectnullsSQL = postgresRespectnullsSQL
+	G.h.posSQL = postgresPosSQL
+	G.h.bitwisenotSQL = postgresBitwisenotSQL
 	G.h.intervalSQL = postgresIntervalSQL
 	G.h.placeholderSQL = postgresPlaceholderSQL
 
 	// dialect-only <key>_sql methods
+	G.methods[KJSONObjectAgg] = postgresJsonobjectaggSQL
+	G.methods[KRegexpFullMatch] = postgresRegexpfullmatchSQL
+	G.methods[KRegexpLike] = postgresRegexplikeSQL
+	G.methods[KCurrentTime] = postgresCurrenttimeSQL
+	G.methods[KCurrentTimestamp] = postgresCurrenttimestampSQL
 	G.methods[KSchemaCommentProperty] = postgresSchemacommentpropertySQL
 	G.methods[KCommentColumnConstraint] = postgresCommentcolumnconstraintSQL
 	G.methods[KArray] = postgresArraySQL
 	G.methods[KIsAscii] = postgresIsasciiSQL
 	G.methods[KCurrentSchema] = postgresCurrentschemaSQL
 	G.methods[KArrayContains] = postgresArraycontainsSQL
+}
+
+func postgresWithProperties(g *Generator, properties *Expr) string {
+	var withProps, postWith []*Expr
+	for _, prop := range properties.Expressions() {
+		if prop.IsA(KOnCommitProperty, KTableSpaceProperty) {
+			postWith = append(postWith, prop)
+		} else {
+			withProps = append(withProps, prop)
+		}
+	}
+	if len(postWith) > 1 {
+		var onCommit, tableSpace []*Expr
+		for _, prop := range postWith {
+			if prop.IsA(KTableSpaceProperty) {
+				tableSpace = append(tableSpace, prop)
+			} else {
+				onCommit = append(onCommit, prop)
+			}
+		}
+		postWith = append(onCommit, tableSpace...)
+	}
+	sql := g.baseWithProperties(New(KProperties, "expressions", withProps))
+	postSQL := g.expressions(New(KProperties, "expressions", postWith), exprsOpts{sep: strp2(" "), noIndent: true})
+	if postSQL != "" {
+		sep := ""
+		if sql != "" {
+			sep = " "
+		}
+		return sql + g.segSep(postSQL, sep)
+	}
+	return sql
+}
+
+func postgresArraysizeSQL(g *Generator, expression *Expr) string {
+	// ARRAY_LENGTH(arr, 1) returns NULL for an empty array, whereas CARDINALITY returns 0
+	if !expression.ArgB("expression") {
+		return g.fn("CARDINALITY", expression.This())
+	}
+	return g.baseArraysizeSQL(expression)
+}
+
+func postgresStarSQL(g *Generator, expression *Expr) string {
+	if g.s.STAR_EXCEPT == "EXCEPT" && expression.ArgB("except_") {
+		g.unsupported("PostgreSQL does not support EXCEPT in the SELECT projection")
+	}
+	return g.baseStarSQL(expression)
+}
+
+func postgresNativeDayofweekSQL(g *Generator, expression *Expr) string {
+	return g.sql(New(KExtract, "this", VarChecked("DOW"), "expression", expression.This()))
+}
+
+func postgresExtractSQL(g *Generator, expression *Expr) string {
+	if !expression.ArgB("date_part") {
+		return g.baseExtractSQL(expression)
+	}
+	part := expression.This()
+	name := g.s.DATE_PART_WITH_EXPRESSION
+	if part.IsA(KVar) {
+		name = "DATE_PART"
+		part = LiteralString(pyLower(part.Name()))
+	}
+	return g.fn(name, part, expression.Expression())
+}
+
+func postgresHexLatin1(s string) string {
+	const hexDigits = "0123456789abcdef"
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for _, r := range s {
+		v := byte(r)
+		b.WriteByte(hexDigits[v>>4])
+		b.WriteByte(hexDigits[v&0x0f])
+	}
+	return b.String()
+}
+
+func postgresBytestringSQL(g *Generator, expression *Expr) string {
+	if !expression.ArgB("is_bytes") {
+		return g.baseBytestringSQL(expression)
+	}
+	return g.fn("DECODE", LiteralString(postgresHexLatin1(expression.ThisS())), LiteralString("hex"))
+}
+
+func postgresJsonobjectaggSQL(g *Generator, expression *Expr) string {
+	args := expression.Expressions()
+	var pair *Expr
+	if len(args) == 1 {
+		pair = args[0]
+	}
+	// Only the SQL/JSON spelling, JSON_OBJECTAGG, accepts these clauses.
+	if pair.IsA(KFormatJson) ||
+		expression.ArgB("null_handling") ||
+		expression.HasArgKey("unique_keys") && expression.Arg("unique_keys") != nil ||
+		expression.ArgB("return_type") ||
+		expression.ArgB("encoding") {
+		return g.jsonobjectSQL(expression, "")
+	}
+	if pair.IsA(KJSONKeyValue) {
+		args = []*Expr{pair.This(), pair.Expression()}
+	}
+	return g.fn("JSON_OBJECT_AGG", gchunkCExprsToAny(args)...)
 }
 
 func postgresLateralSQL(g *Generator, expression *Expr) string {
@@ -510,6 +717,14 @@ func postgresUnnestSQL(g *Generator, expression *Expr) string {
 
 			return "JSON_ARRAY_ELEMENTS(" + argAsJSON + ")" + alias
 		}
+
+		// PostgreSQL before 16 requires an alias for subqueries in FROM.
+		if query := transformUnnestWithOffset(expression, true, nil); query != nil {
+			if expression.Parent().IsA(KJoin) {
+				return g.sql(New(KLateral, "this", query))
+			}
+			return g.sql(query)
+		}
 	}
 
 	return g.baseUnnestSQL(expression)
@@ -581,7 +796,8 @@ func postgresCastSQL(g *Generator, expression *Expr, safePrefix string) string {
 	this := expression.This()
 
 	// Postgres casts DIV() to decimal for transpilation but when roundtripping it's superfluous
-	if this.IsA(KIntDiv) && expression.ArgE("to").Equal(New(KDataType, "this", DT_DECIMAL)) {
+	_, hasIntDiv := g.s.TRANSFORMS[KIntDiv]
+	if this.IsA(KIntDiv) && hasIntDiv && expression.ArgE("to").Equal(New(KDataType, "this", DT_DECIMAL)) {
 		return g.sql(this)
 	}
 
@@ -619,9 +835,83 @@ func postgresRespectnullsSQL(g *Generator, expression *Expr) string {
 	return g.sql(expression.Arg("this"))
 }
 
+func postgresRegexpfullmatchSQL(g *Generator, expression *Expr) string {
+	dhUnsupportedArgs(g, expression, "options")
+	pattern := expression.Expression().Unnest()
+	if !pattern.IsString() || strings.ContainsAny(pattern.Name(), postgresRegexpFullMatchMetachars) {
+		g.unsupported("Only plain literal REGEXP_FULL_MATCH patterns translate to SIMILAR TO")
+	}
+	predicate := New(KSimilarTo, "this", expression.This(), "expression", expression.Expression())
+	return g.sql(ParenExpr(predicate, false))
+}
+
+// PostgreSQL reads adjacent +~ and ~+ as single operator names.
+func postgresPosSQL(g *Generator, expression *Expr) string {
+	operand := g.sqlKey(expression, "this")
+	if strings.HasPrefix(operand, "~") {
+		return "+ " + operand
+	}
+	return "+" + operand
+}
+
+func postgresBitwisenotSQL(g *Generator, expression *Expr) string {
+	operand := g.sqlKey(expression, "this")
+	if strings.HasPrefix(operand, "+") {
+		return "~ " + operand
+	}
+	return "~" + operand
+}
+
+func postgresRegexplikeSQL(g *Generator, expression *Expr) string {
+	flag := expression.ArgE("flag")
+	if flag == nil {
+		return g.binary(expression, "~")
+	}
+
+	// Postgres has no flags argument for ~, only the case-insensitive ~* operator. Of the
+	// case flags, the last one wins, e.g. 'ic' is case-sensitive and 'ci' is not
+	flags := ""
+	if flag.IsString() {
+		flags = flag.Name()
+	}
+	validFlags := flag.IsString()
+	if validFlags {
+		for _, ch := range flags {
+			if ch != 'i' && ch != 'c' {
+				validFlags = false
+				break
+			}
+		}
+	}
+	if !validFlags {
+		g.unsupported("Only the case flags 'i' and 'c' are supported for ~ in Postgres")
+	}
+	if strings.LastIndexByte(flags, 'i') > strings.LastIndexByte(flags, 'c') {
+		return g.binary(expression, "~*")
+	}
+	return g.binary(expression, "~")
+}
+
 func postgresCurrentschemaSQL(g *Generator, expression *Expr) string {
 	dhUnsupportedArgs(g, expression, "this")
 	return "CURRENT_SCHEMA"
+}
+
+func postgresCurrenttimeSQL(g *Generator, expression *Expr) string {
+	precision := expression.This()
+	if precision != nil {
+		return g.fn("CURRENT_TIME", precision)
+	}
+	return "CURRENT_TIME"
+}
+
+func postgresCurrenttimestampSQL(g *Generator, expression *Expr) string {
+	// Other dialects can use this argument for a time zone instead of a precision.
+	precision := expression.This()
+	if precision != nil && precision.IsInt() {
+		return g.fn("CURRENT_TIMESTAMP", precision)
+	}
+	return "CURRENT_TIMESTAMP"
 }
 
 func postgresIntervalSQL(g *Generator, expression *Expr) string {
@@ -629,10 +919,14 @@ func postgresIntervalSQL(g *Generator, expression *Expr) string {
 
 	this := expression.This()
 	if strings.HasPrefix(unit, "quarter") && this.IsA(KLiteral) {
-		n := postgresPyInt(this)
-		n = new(big.Int).Mul(n, postgresBigInt3)
-		this.Replace(LiteralString(n.String()))
-		expression.ArgE("unit").Replace(VarChecked("MONTH"))
+		if this.IsInt() || (this.IsString() && isPyInt(this.ThisS())) {
+			n := postgresPyInt(this)
+			n = new(big.Int).Mul(n, postgresBigInt3)
+			this.Replace(LiteralString(n.String()))
+			expression.ArgE("unit").Replace(VarChecked("MONTH"))
+		} else {
+			g.unsupported("Postgres intervals need a whole number of quarters")
+		}
 	}
 
 	return g.baseIntervalSQL(expression)

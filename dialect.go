@@ -2,6 +2,7 @@ package sqlengine
 
 import (
 	"math"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -10,13 +11,26 @@ import (
 	"unicode/utf8"
 )
 
+// intLiteralBound represents one entry of Dialect.INT_LITERAL_TYPES.
+type intLiteralBound struct {
+	Max  string
+	Type DType
+}
+
+// versionPhrase represents one entry of Parser.VERSION_PHRASES.
+type versionPhrase struct {
+	Words []string
+	Value string
+}
+
 // Normalization strategies mirror sqlglot.dialects.dialect.NormalizationStrategy values.
 const (
-	NormLowercase            = "LOWERCASE"
-	NormUppercase            = "UPPERCASE"
-	NormCaseSensitive        = "CASE_SENSITIVE"
-	NormCaseInsensitive      = "CASE_INSENSITIVE"
-	NormCaseInsensitiveUpper = "CASE_INSENSITIVE_UPPERCASE"
+	NormLowercase                 = "LOWERCASE"
+	NormUppercase                 = "UPPERCASE"
+	NormCaseSensitive             = "CASE_SENSITIVE"
+	NormCaseInsensitive           = "CASE_INSENSITIVE"
+	NormCaseInsensitiveUpper      = "CASE_INSENSITIVE_UPPERCASE"
+	NormCaseInsensitiveExceptTbls = "CASE_INSENSITIVE_EXCEPT_TABLES"
 )
 
 // Dialect mirrors a sqlglot Dialect instance.
@@ -76,6 +90,7 @@ type dialectHooks struct {
 	toJSONPath            func(d *Dialect, path *Expr) *Expr
 	generateValuesAliases func(d *Dialect, e *Expr) []*Expr
 	tokenize              func(d *Dialect, sql string) ([]*Token, error)
+	intLiteralType        func(d *Dialect, e *Expr) DType
 }
 
 // Is reports whether the dialect is (or inherits from) the given dialect name.
@@ -258,23 +273,80 @@ func (d *Dialect) NormalizeIdentifier(e *Expr) *Expr {
 	return d.baseNormalizeIdentifier(e)
 }
 
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func asciiUpper(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'a' && c <= 'z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'a' && b[j] <= 'z' {
+					b[j] -= 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
 func (d *Dialect) baseNormalizeIdentifier(e *Expr) *Expr {
-	if e.IsA(KIdentifier) && d.NormalizationStrategy != NormCaseSensitive &&
-		(!e.ArgB("quoted") || d.NormalizationStrategy == NormCaseInsensitive || d.NormalizationStrategy == NormCaseInsensitiveUpper) {
-		var normalized string
-		if d.NormalizationStrategy == NormUppercase || d.NormalizationStrategy == NormCaseInsensitiveUpper {
+	if !e.IsA(KIdentifier) {
+		return e
+	}
+	strategy := d.NormalizationStrategy
+	if strategy == NormCaseSensitive {
+		return e
+	}
+	if strategy == NormCaseInsensitiveExceptTbls {
+		parent := e.Parent()
+		for parent.IsA(KDot) {
+			parent = parent.Parent()
+		}
+		if parent.IsA(KUserDefinedFunction) ||
+			(parent.IsA(KTable) && parent.DbName() != "" &&
+				(truthy(parent.MetaGet("quoted_table")) || !truthy(parent.MetaGet("maybe_column")))) ||
+			truthy(e.MetaGet("is_table")) {
+			return e
+		}
+	} else if e.ArgB("quoted") && strategy != NormCaseInsensitive && strategy != NormCaseInsensitiveUpper {
+		return e
+	}
+
+	var normalized string
+	if strategy == NormUppercase || strategy == NormCaseInsensitiveUpper {
+		if d.S.ASCII_ONLY_NORMALIZATION {
+			normalized = asciiUpper(e.ThisS())
+		} else {
 			normalized = pyUpper(e.ThisS())
+		}
+	} else {
+		if d.S.ASCII_ONLY_NORMALIZATION {
+			normalized = asciiLower(e.ThisS())
 		} else {
 			normalized = pyLower(e.ThisS())
 		}
-		e.Set("this", normalized)
 	}
+	e.Set("this", normalized)
 	return e
 }
 
 // CaseSensitive mirrors Dialect.case_sensitive.
 func (d *Dialect) CaseSensitive(text string) bool {
-	if d.NormalizationStrategy == NormCaseInsensitive {
+	if d.NormalizationStrategy == NormCaseInsensitive || d.NormalizationStrategy == NormCaseInsensitiveExceptTbls {
 		return false
 	}
 	for _, r := range text {
@@ -360,4 +432,42 @@ func (d *Dialect) QuoteIdentifier(e *Expr, identify bool) *Expr {
 		e.Set("quoted", d.CanQuote(e, mode))
 	}
 	return e
+}
+
+// IntLiteralType mirrors Dialect.int_literal_type.
+func (d *Dialect) IntLiteralType(e *Expr) DType {
+	if d.hooks != nil && d.hooks.intLiteralType != nil {
+		return d.hooks.intLiteralType(d, e)
+	}
+	return d.baseIntLiteralType(e)
+}
+
+func (d *Dialect) baseIntLiteralType(e *Expr) DType {
+	if e == nil {
+		return DT_INT
+	}
+	val, isInt := e.toPyNumber()
+	if val == nil || !isInt {
+		return DT_INT
+	}
+	iv, _ := val.Int(nil)
+	return d.IntegerTypeForBigInt(iv)
+}
+
+// IntegerTypeForBigInt mirrors Dialect.integer_type_for_value.
+func (d *Dialect) IntegerTypeForBigInt(value *big.Int) DType {
+	for _, bound := range d.S.INT_LITERAL_TYPES {
+		if bound.Max == "" {
+			return bound.Type
+		}
+		if b, ok := new(big.Int).SetString(bound.Max, 10); ok && value.Cmp(b) <= 0 {
+			return bound.Type
+		}
+	}
+	return DT_INT
+}
+
+// DecimalLiteralType mirrors Dialect.decimal_literal_type.
+func (d *Dialect) DecimalLiteralType(text string) DType {
+	return DT_DOUBLE
 }

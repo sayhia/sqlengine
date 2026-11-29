@@ -51,8 +51,13 @@ func (g *Generator) charactersetSQL(expression *Expr) string {
 	return def + "CHARACTER SET=" + g.sqlKey(expression, "this")
 }
 
-// column_parts (generator.py L1139).
+// column_parts (generator.py L1246).
 func (g *Generator) baseColumnParts(expression *Expr) string {
+	if expression.ArgB("shadow") && g.d.S.PROJECTION_ALIASES_SHADOW_SOURCE_NAMES {
+		// The qualifier would be captured by a colliding projection alias (see qualify_columns)
+		return g.sqlKey(expression, "this")
+	}
+
 	var parts []string
 	for _, k := range []string{"catalog", "db", "table", "this"} {
 		if part := expression.Arg(k); truthy(part) {
@@ -236,31 +241,40 @@ func (g *Generator) periodforsystemtimeconstraintSQL(expression *Expr) string {
 	return "PERIOD FOR SYSTEM_TIME (" + g.sqlKey(expression, "this") + ", " + g.sqlKey(expression, "expression") + ")"
 }
 
-// notnullcolumnconstraint_sql (generator.py L1256).
+// notnullcolumnconstraint_sql (generator.py L1367).
 func (g *Generator) notnullcolumnconstraintSQL(expression *Expr) string {
-	if expression.ArgB("allow_null") {
-		return "NULL"
+	onConflict := g.sqlKey(expression, "on_conflict")
+	if onConflict != "" {
+		onConflict = " " + onConflict
 	}
-	return "NOT NULL"
+	if expression.ArgB("allow_null") {
+		return "NULL" + onConflict
+	}
+	return "NOT NULL" + onConflict
 }
 
-// primarykeycolumnconstraint_sql (generator.py L1259).
+// primarykeycolumnconstraint_sql (generator.py L1372).
 func (g *Generator) primarykeycolumnconstraintSQL(expression *Expr) string {
+	onConflict := g.sqlKey(expression, "on_conflict")
+	if onConflict != "" {
+		onConflict = " " + onConflict
+	}
 	desc := expression.Arg("desc")
 	if desc != nil {
 		if truthy(desc) {
-			return "PRIMARY KEY DESC"
+			return "PRIMARY KEY DESC" + onConflict
 		}
-		return "PRIMARY KEY ASC"
+		return "PRIMARY KEY ASC" + onConflict
 	}
 	options := g.expressions(expression, exprsOpts{key: "options", flat: true, sep: strp2(" ")})
 	if options != "" {
 		options = " " + options
 	}
-	return "PRIMARY KEY" + options
+	include := g.sqlKey(expression, "include")
+	return "PRIMARY KEY" + onConflict + include + options
 }
 
-// uniquecolumnconstraint_sql (generator.py L1267).
+// uniquecolumnconstraint_sql (generator.py L1385).
 func (g *Generator) uniquecolumnconstraintSQL(expression *Expr) string {
 	this := g.sqlKey(expression, "this")
 	if this != "" {
@@ -282,7 +296,8 @@ func (g *Generator) uniquecolumnconstraintSQL(expression *Expr) string {
 	if options != "" {
 		options = " " + options
 	}
-	return "UNIQUE" + nullsSQL + this + indexType + onConflict + options
+	include := g.sqlKey(expression, "include")
+	return "UNIQUE" + nullsSQL + this + indexType + onConflict + include + options
 }
 
 // inoutcolumnconstraint_sql (generator.py L1279).
@@ -629,8 +644,13 @@ func (g *Generator) prependCtes(expression *Expr, sql_ string) string {
 	return sql_
 }
 
-// with_sql (generator.py L1520).
+// with_sql (generator.py L1637).
 func (g *Generator) withSQL(expression *Expr) string {
+	udfs := g.expressions(expression, exprsOpts{key: "udfs", flat: true})
+	if udfs != "" {
+		udfs = "WITH " + udfs
+	}
+
 	sql := g.expressions(expression, exprsOpts{flat: true})
 	recursive := ""
 	if g.s.CTE_RECURSIVE_KEYWORD_REQUIRED && expression.ArgB("recursive") {
@@ -640,8 +660,18 @@ func (g *Generator) withSQL(expression *Expr) string {
 	if search != "" {
 		search = " " + search
 	}
+	cycle := g.sqlKey(expression, "cycle")
+	if cycle != "" {
+		cycle = " " + cycle
+	}
 
-	return "WITH " + recursive + sql + search
+	if sql != "" {
+		sql = "WITH " + recursive + sql + search + cycle
+	}
+	if udfs != "" && sql != "" {
+		return udfs + " " + sql
+	}
+	return udfs + sql
 }
 
 // cte_sql (generator.py L1532).
@@ -700,8 +730,14 @@ func (g *Generator) bitstringSQL(expression *Expr) string {
 	return chunkAPyIntBase(this, 2)
 }
 
-// hexstring_sql (generator.py L1574). binaryFunctionRepr "" means None.
+// hexstring_sql (generator.py L1698). binaryFunctionRepr "" means None.
 func (g *Generator) baseHexstringSQL(expression *Expr, binaryFunctionRepr string) string {
+	if expression.ArgB("is_character") {
+		g.unsupported("Hexadecimal character literals are only supported in Teradata")
+		escaped := strings.ReplaceAll(expression.ThisS(), "'", "''")
+		return "'" + escaped + "'XC"
+	}
+
 	this := g.sqlKey(expression, "this")
 	isIntegerType := expression.ArgB("is_integer")
 
@@ -728,12 +764,28 @@ func (g *Generator) baseHexstringSQL(expression *Expr, binaryFunctionRepr string
 	return g.d.S.HEX_START + this + g.d.S.HEX_END
 }
 
-// bytestring_sql (generator.py L1599).
-func (g *Generator) bytestringSQL(expression *Expr) string {
+// bytestring_sql (generator.py L1727).
+func (g *Generator) baseBytestringSQL(expression *Expr) string {
 	this := g.sqlKey(expression, "this")
+	isBytes := expression.ArgB("is_bytes")
+	if isBytes && g.s.BYTE_STRING_FUNCTION != "" {
+		// Hex digits can be quoted directly without escaping.
+		const hexDigits = "0123456789abcdef"
+		var b strings.Builder
+		b.Grow(len(this)*2 + 2)
+		b.WriteByte('\'')
+		for _, r := range this {
+			v := byte(r)
+			b.WriteByte(hexDigits[v>>4])
+			b.WriteByte(hexDigits[v&0x0f])
+		}
+		b.WriteByte('\'')
+		return g.fn(g.s.BYTE_STRING_FUNCTION, b.String())
+	}
+
 	if g.d.S.BYTE_START != "" {
-		escapedByteString := g.escapeStr(this, false, g.d.S.BYTE_END, g.escapedByteQuoteEnd, true)
-		isBytes := expression.ArgB("is_bytes")
+		escapeBackslash := len(g.d.T.NUMERIC_ESCAPES) > 0 || g.d.T.DROP_UNKNOWN_ESCAPES
+		escapedByteString := g.escapeStrOpts(this, escapeBackslash, g.d.S.BYTE_END, g.escapedByteQuoteEnd, true, isBytes)
 		delimitedByteString := g.d.S.BYTE_START + escapedByteString + g.d.S.BYTE_END
 		if isBytes && !g.d.S.BYTE_STRING_IS_BYTES_TYPE {
 			return g.sql(chunkACast(delimitedByteString, DT_BINARY, g.d))
@@ -756,17 +808,18 @@ func (g *Generator) bytestringSQL(expression *Expr) string {
 // chunkAEscapedUnicodeRE mirrors generator.ESCAPED_UNICODE_RE = re.compile(r"\\(\d+)").
 var chunkAEscapedUnicodeRE = regexp.MustCompile(`\\(\p{Nd}+)`)
 
-// unicodestring_sql (generator.py L1630).
+// unicodestring_sql (generator.py L1767).
 func (g *Generator) unicodestringSQL(expression *Expr) string {
 	this := g.sqlKey(expression, "this")
 	escape := expression.ArgE("escape")
+	unicodeStart := g.d.S.UNICODE_START
 
 	var escapeSubstitute func(groups []string) string
 	var leftQuote, rightQuote string
-	if g.d.S.UNICODE_START != "" {
+	if unicodeStart != "" {
 		// r"\\\1"
 		escapeSubstitute = func(groups []string) string { return "\\" + groups[1] }
-		leftQuote, rightQuote = g.d.S.UNICODE_START, g.d.S.UNICODE_END
+		leftQuote, rightQuote = unicodeStart, g.d.S.UNICODE_END
 	} else {
 		// r"\\u\1"
 		escapeSubstitute = func(groups []string) string { return "\\u" + groups[1] }
@@ -790,13 +843,24 @@ func (g *Generator) unicodestringSQL(expression *Expr) string {
 		escapeSQL = ""
 	}
 
-	if g.d.S.UNICODE_START == "" || (escape != nil && !g.s.SUPPORTS_UESCAPE) {
+	if unicodeStart == "" || (escape != nil && !g.s.SUPPORTS_UESCAPE) {
 		repl := escapeSubstitute
 		if g.s.UNICODE_SUBSTITUTE != nil {
 			// UNICODE_SUBSTITUTE receives m.group(1).
 			repl = func(groups []string) string { return g.s.UNICODE_SUBSTITUTE(g, groups[1]) }
 		}
 		this = chunkARegexSub(escapePattern, this, repl)
+	}
+
+	if unicodeStart != "" {
+		// A Unicode literal only escapes its delimiter by doubling it; the escape character
+		// introduces a code point, so the dialect's ordinary string escapes don't apply here
+		this = g.replaceLineBreaks(this)
+		if rightQuote != "" {
+			this = strings.ReplaceAll(this, rightQuote, rightQuote+rightQuote)
+		}
+	} else {
+		this = g.escapeStr(this, false, "", "", false)
 	}
 
 	return leftQuote + this + rightQuote + escapeSQL
@@ -856,12 +920,7 @@ func (g *Generator) datatypeParamBoundLimiter(expression *Expr, typeValue DType,
 			paramValue = param.This()
 		}
 		if paramValue.IsA(KLiteral) && paramValue.IsNumber() {
-			v, _ := paramValue.toPyNumber()
-			if v == nil {
-				panic(&ValueError{Msg: "[<class 'decimal.ConversionSyntax'>]"})
-			}
-			iv, _ := v.Int(nil)
-			if iv.Cmp(big.NewInt(int64(bound))) > 0 {
+			if v, _ := paramValue.toPyNumber(); v != nil && v.Cmp(new(big.Float).SetInt64(int64(bound))) > 0 {
 				g.unsupported(fmt.Sprintf(
 					"%s parameter %s exceeds %s's maximum of %d; capping",
 					dtypeValues[typeValue], paramValue.Name(), g.d.ClassName, bound,
@@ -910,7 +969,11 @@ func (g *Generator) baseDatatypeSQL(expression *Expr) string {
 	if isDType && typeValue == DT_USERDEFINED && expression.ArgB("kind") {
 		typeSQL = g.sqlKey(expression, "kind")
 	} else if isDType && typeValue == DT_CHARACTER_SET {
-		return "CHAR CHARACTER SET " + g.sqlKey(expression, "kind")
+		char := "CHAR"
+		if interior != "" {
+			char = "CHAR(" + interior + ")"
+		}
+		return char + " CHARACTER SET " + g.sqlKey(expression, "kind")
 	} else if isDType {
 		if mapped, ok := g.s.TYPE_MAPPING[typeValue]; ok {
 			typeSQL = mapped
@@ -997,9 +1060,9 @@ func (g *Generator) baseDeleteSQL(expression *Expr) string {
 	return g.prependCtes(expression, "DELETE"+hint+tables+expressionSQL)
 }
 
-// drop_sql (generator.py L1796).
+// drop_sql (generator.py L1941).
 func (g *Generator) baseDropSQL(expression *Expr) string {
-	this := g.sqlKey(expression, "this")
+	tables := g.expressions(expression, exprsOpts{key: "tables", flat: true})
 	expressions := g.expressions(expression, exprsOpts{flat: true})
 	if expressions != "" {
 		expressions = " (" + expressions + ")"
@@ -1055,8 +1118,12 @@ func (g *Generator) baseDropSQL(expression *Expr) string {
 	if expression.ArgB("sync") {
 		sync = " SYNC"
 	}
-	return "DROP" + temporary + materialized + iceberg + " " + kind + concurrentlySQL + existsSQL + this +
-		onCluster + expressions + cascade + restrict + constraints + purge + sync
+	force := ""
+	if expression.ArgB("force") {
+		force = " FORCE"
+	}
+	return "DROP" + temporary + materialized + iceberg + " " + kind + concurrentlySQL + existsSQL + tables +
+		onCluster + expressions + cascade + restrict + constraints + purge + sync + force
 }
 
 // set_operation (generator.py L1820).
@@ -1115,13 +1182,14 @@ func (g *Generator) setOperation(expression *Expr) string {
 	return sideKind + opName + distinctOrAll + byName + on
 }
 
-// set_operations (generator.py L1853).
+// set_operations (generator.py L1998).
 func (g *Generator) setOperations(expression *Expr) string {
 	if !g.s.SET_OP_MODIFIERS {
 		limit := expression.ArgE("limit")
 		order := expression.ArgE("order")
+		offset := expression.ArgE("offset")
 
-		if limit != nil || order != nil {
+		if limit != nil || order != nil || offset != nil {
 			// exp.subquery(expression, "_l_0", copy=False).select("*", copy=False)
 			sub := New(KSubquery, "this", expression, "alias", New(KTableAlias, "this", ToIdentifier("_l_0", nil)))
 			sel := New(KSelect)
@@ -1129,35 +1197,104 @@ func (g *Generator) setOperations(expression *Expr) string {
 			sel.Set("expressions", []*Expr{Star()})
 			sel = g.moveCtesToTopLevel(sel)
 
-			if limit != nil {
-				sel = chunkASelectLimit(sel, limit.Pop())
-			}
-			if order != nil {
-				sel = chunkASelectOrderBy(sel, order.Pop())
+			for _, arg := range []string{"limit", "order", "offset"} {
+				if v := expression.ArgE(arg); v != nil {
+					sel.Set(arg, v.Pop())
+				}
 			}
 			return g.sql(sel)
 		}
 	}
 
+	hasAnyQueryMod := func(e *Expr) bool {
+		for _, key := range QUERY_MODIFIERS {
+			if truthy(e.Arg(key)) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var sqls []string
 	stack := []any{expression}
+	depth := 0
+	openParens := ""
 
 	for len(stack) > 0 {
 		node := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
-		if n, ok := node.(*Expr); ok && n.IsA(KSetOperation) {
+		if d, ok := node.(int); ok {
+			// Closes a plain grouping opened below, restoring its depth
+			depth = d
+			if len(sqls) > 0 {
+				sqls[len(sqls)-1] += g.sep("") + g.indent(")", depth, 0, false, false)
+			}
+		} else if n, ok := node.(*Expr); ok && n.IsA(KSetOperation) {
 			stack = append(stack, n.Arg("expression"))
 			stack = append(stack, g.maybeCommentFull(g.setOperation(n), nil, n.Comments(), true, true))
-			stack = append(stack, n.Arg("this"))
+			left := n.ArgE("this")
+			if !g.s.SET_OP_PARENTHESIZED_OPERANDS && !g.d.S.INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT {
+				var wrappers []*Expr
+				inner := left
+				for inner.IsA(KSubquery) && inner.IsWrapper() {
+					wrappers = append(wrappers, inner)
+					inner = inner.This()
+				}
+				if inner.IsA(KSetOperation) && !inner.ArgB("with_") && !hasAnyQueryMod(inner) {
+					for _, w := range wrappers {
+						inner.AddComments(w.PopComments(), false)
+					}
+					left = inner
+				}
+			} else if g.s.SET_OP_PARENTHESIZED_OPERANDS &&
+				left.IsA(KSubquery) &&
+				left.IsWrapper() &&
+				len(left.Comments()) == 0 &&
+				left.This().IsA(KSetOperation) &&
+				!left.This().ArgB("with_") &&
+				!hasAnyQueryMod(left.This()) {
+				openParens += g.indent("(", depth, 0, false, false) + g.sep("")
+				stack = append(stack, depth)
+				depth++
+				left = left.This()
+			}
+			stack = append(stack, left)
 		} else {
-			sqls = append(sqls, g.sql(node))
+			if n, ok := node.(*Expr); ok {
+				if !g.s.SET_OP_LIMITS && n.IsA(KSelect) && n.ArgB("limit") {
+					n = n.QuerySubquery(nil, false)
+				}
+				if !g.s.SET_OP_PARENTHESIZED_OPERANDS && n.IsA(KSubquery) {
+					sel := New(KSelect)
+					sel.Set("from_", New(KFrom, "this", n))
+					sel.Set("expressions", []*Expr{Star()})
+					n = sel
+				}
+				node = n
+			}
+			sqls = append(sqls, openParens+g.indent(g.sql(node), depth, 0, false, false))
+			openParens = ""
 		}
 	}
 
 	this := strings.Join(sqls, g.sep1())
 	this = g.queryModifiers(expression, this)
 	return g.prependCtes(expression, this)
+}
+
+// per_sql (generator.py L2113).
+func (g *Generator) perSQL(expression *Expr) string {
+	exprs := expression.Expressions()
+	parts := make([]string, len(exprs))
+	for i, key := range exprs {
+		if key.IsA(KOrdered) && key.ArgB("with_fill") {
+			parts[i] = g.sqlKey(key, "this") + " " + g.sqlKey(key, "with_fill")
+		} else {
+			parts[i] = g.sql(key)
+		}
+	}
+	return g.sqlKey(expression, "this") + " PER (" + strings.Join(parts, ", ") + ")"
 }
 
 // fetch_sql (generator.py L1890).
@@ -1239,7 +1376,11 @@ func (g *Generator) indexparametersSQL(expression *Expr) string {
 	}
 	tablespace := g.sqlKey(expression, "tablespace")
 	if tablespace != "" {
-		tablespace = " USING INDEX TABLESPACE " + tablespace
+		prefix := " USING INDEX"
+		if expression.Parent().IsA(KIndex) {
+			prefix = ""
+		}
+		tablespace = prefix + " TABLESPACE " + tablespace
 	}
 	on := g.sqlKey(expression, "on")
 	if on != "" {
@@ -1305,13 +1446,30 @@ func (g *Generator) baseDynamicidentifierSQL(expression *Expr) string {
 	return g.fn("IDENTIFIER", this)
 }
 
-// identifier_sql (generator.py L1967).
+// identifier_sql (generator.py L2175).
 func (g *Generator) baseIdentifierSQL(expression *Expr) string {
 	text := expression.Name()
 	lower := pyLower(text)
 	quoted := expression.ArgB("quoted")
 	if g.normalize && !quoted {
 		text = lower
+	}
+	if nEsc := len(g.identifierEscapedSequences); nEsc > 0 {
+		if esc, ok := g.identifierEscapedSequences["\\"]; ok {
+			text = strings.ReplaceAll(text, "\\", esc)
+		}
+		escKeys := make([]string, 0, nEsc)
+		for k := range g.identifierEscapedSequences {
+			if k != "\\" {
+				escKeys = append(escKeys, k)
+			}
+		}
+		if len(escKeys) > 1 {
+			slices.Sort(escKeys)
+		}
+		for _, ch := range escKeys {
+			text = strings.ReplaceAll(text, ch, g.identifierEscapedSequences[ch])
+		}
 	}
 	text = strings.ReplaceAll(text, g.identifierEnd, g.escapedIdentifierEnd)
 	firstChar := ""

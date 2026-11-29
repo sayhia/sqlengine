@@ -295,13 +295,7 @@ func canonicalizeReplaceIntPredicate(expression *Expr) {
 
 // optxNeq mirrors Expr.neq(other) (Expr._binop(NEQ, other)) for an expression operand.
 func optxNeq(e *Expr, other *Expr) *Expr {
-	this := e.Copy()
-	other = other.Copy()
-	if !this.IsA(KNEQ) && !other.IsA(KNEQ) {
-		this = wrapIfKind(this, KBinary)
-		other = wrapIfKind(other, KBinary)
-	}
-	return New(KNEQ, "this", this, "expression", other)
+	return exprBinop(KNEQ, e, other)
 }
 
 // optxIsType mirrors Expr.is_type(*dtypes) with its class dispatch: DataType.is_type for data

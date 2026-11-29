@@ -88,7 +88,7 @@ func (g *Generator) cubeSQL(expression *Expr) string {
 }
 
 // group_sql (generator.py L2758).
-func (g *Generator) groupSQL(expression *Expr) string {
+func (g *Generator) baseGroupSQL(expression *Expr) string {
 	modifier := ""
 	if groupByAll, ok := expression.Arg("all").(bool); ok {
 		if groupByAll {
@@ -124,17 +124,37 @@ func (g *Generator) groupSQL(expression *Expr) string {
 
 	if len(expression.Expressions()) > 0 && groupings != "" {
 		if stripped := pyStrip(groupings); stripped != "WITH CUBE" && stripped != "WITH ROLLUP" {
-			groupBy = groupBy + g.s.GROUPINGS_SEP
+			addSeparator := true
+			if groupingSets != "" {
+				if g.s.SUPPORTS_GROUPING_SETS_AS_SUFFIX {
+					addSeparator = false
+				} else {
+					g.unsupported("GROUPING SETS without a comma after GROUP BY expressions is not supported")
+				}
+			}
+			if addSeparator {
+				groupBy = groupBy + g.s.GROUPINGS_SEP
+			}
 		}
 	}
 
 	return groupBy + groupings
 }
 
-// having_sql (generator.py L2790).
+// having_sql (generator.py L3050).
 func (g *Generator) havingSQL(expression *Expr) string {
 	this := g.indentDefault(g.sqlKey(expression, "this"))
 	return g.seg("HAVING") + g.sep1() + this
+}
+
+// connectto_sql (generator.py L3054).
+func (g *Generator) connecttoSQL(expression *Expr) string {
+	return "CONNECT " + g.sqlKey(expression, "this")
+}
+
+// disconnect_sql (generator.py L3057).
+func (g *Generator) disconnectSQL(expression *Expr) string {
+	return "DISCONNECT"
 }
 
 // connect_sql (generator.py L2794).
@@ -157,8 +177,23 @@ func (g *Generator) priorSQL(expression *Expr) string {
 	return "PRIOR " + g.sqlKey(expression, "this")
 }
 
-// join_sql (generator.py L2805).
+// join_sql (generator.py L3068).
 func (g *Generator) baseJoinSQL(expression *Expr) string {
+	return g.baseJoinSQLWithOp(expression, "")
+}
+
+func (g *Generator) baseJoinSQLWithOp(expression *Expr, joinOp string) string {
+	if matchCondition := expression.ArgE("match_condition"); matchCondition != nil && !g.s.SUPPORTS_MATCH_CONDITION {
+		if g.s.MATCH_CONDITION_IN_ON && !expression.ArgB("using") {
+			expression = expression.JoinOn([]*Expr{matchCondition}, false, true)
+			expression.Set("match_condition", nil)
+			// Snowflake ASOF joins preserve unmatched left rows.
+			expression.Set("side", "LEFT")
+		} else {
+			g.unsupported("MATCH_CONDITION is not supported")
+		}
+	}
+
 	var side string
 	if kind := expression.KindText(); !g.s.SEMI_ANTI_JOIN_WITH_SIDE && (kind == "SEMI" || kind == "ANTI") {
 		side = ""
@@ -190,6 +225,10 @@ func (g *Generator) baseJoinSQL(expression *Expr) string {
 	if matchCond != "" {
 		matchCond = " MATCH_CONDITION (" + matchCond + ")"
 	}
+	nearest := g.sqlKey(expression, "nearest")
+	if nearest != "" {
+		nearest = " " + nearest
+	}
 	onSQL := g.sqlKey(expression, "on")
 	using := expression.ArgL("using")
 
@@ -220,7 +259,7 @@ func (g *Generator) baseJoinSQL(expression *Expr) string {
 		} else {
 			onSQL = space + "ON " + onSQL
 		}
-	} else if opSQL == "" {
+	} else if opSQL == "" && nearest == "" {
 		if this.IsA(KLateral) && this.Arg("cross_apply") != nil {
 			return " " + thisSQL
 		}
@@ -228,7 +267,9 @@ func (g *Generator) baseJoinSQL(expression *Expr) string {
 		return ", " + thisSQL
 	}
 
-	if opSQL != "STRAIGHT_JOIN" {
+	if joinOp != "" {
+		opSQL = joinOp
+	} else if opSQL != "STRAIGHT_JOIN" {
 		if opSQL != "" {
 			opSQL = opSQL + " JOIN"
 		} else {
@@ -237,7 +278,23 @@ func (g *Generator) baseJoinSQL(expression *Expr) string {
 	}
 
 	pivots := g.expressions(expression, exprsOpts{key: "pivots", sep: strp2(""), flat: true})
-	return g.seg(opSQL) + " " + thisSQL + matchCond + onSQL + pivots
+	return g.seg(opSQL) + " " + thisSQL + matchCond + nearest + onSQL + pivots
+}
+
+// nearest_sql (generator.py L3145).
+func (g *Generator) nearestSQL(expression *Expr) string {
+	if !g.s.SUPPORTS_NEAREST_JOIN {
+		g.unsupported("NEAREST joins are not supported")
+	}
+	approx := ""
+	if expression.ArgB("approximate") {
+		approx = "APPROX "
+	}
+	metric := "DISTANCE"
+	if expression.ArgB("similarity") {
+		metric = "SIMILARITY"
+	}
+	return approx + "NEAREST " + g.sqlKey(expression, "count") + " BY " + metric + " " + g.sqlKey(expression, "this")
 }
 
 // lambda_sql (generator.py L2857).
@@ -286,7 +343,18 @@ func (g *Generator) baseLateralSQL(expression *Expr) string {
 		return opSQL + g.sep1() + this + table + columns
 	}
 
-	alias := g.sqlKey(expression, "alias")
+	tableAlias := expression.ArgE("alias")
+	offset := expression.This().ArgE("offset")
+	if g.s.UNNEST_WITH_ORDINALITY &&
+		tableAlias != nil &&
+		expression.This().IsA(KUnnest) &&
+		offset.IsA(KIdentifier) {
+		// UNNEST ... WITH ORDINALITY stores the ordinality column's name in Unnest.offset
+		tableAlias = tableAlias.Copy()
+		tableAlias.Append("columns", offset.Copy())
+	}
+
+	alias := g.sql(tableAlias)
 	if alias != "" {
 		alias = " AS " + alias
 	}
@@ -300,9 +368,13 @@ func (g *Generator) baseLateralSQL(expression *Expr) string {
 	return g.lateralOp(expression) + " " + this + alias + ordinality
 }
 
-// limit_sql (generator.py L2896).
+// limit_sql (generator.py L3198).
 func (g *Generator) limitSQL(expression *Expr, top bool) string {
 	this := g.sqlKey(expression, "this")
+
+	if exprIsLimitAll(expression) && !g.d.S.SUPPORTS_LIMIT_ALL {
+		return this
+	}
 
 	var args []*Expr
 	for _, k := range []string{"offset", "expression"} {
@@ -461,8 +533,12 @@ func (g *Generator) literalSQL(expression *Expr) string {
 	return text
 }
 
-// escape_str (generator.py L2979). Empty delimiter / escapedDelimiter mean None.
+// escape_str (generator.py L3288). Empty delimiter / escapedDelimiter mean None.
 func (g *Generator) escapeStr(text string, escapeBackslash bool, delimiter string, escapedDelimiter string, isByteString bool) string {
+	return g.escapeStrOpts(text, escapeBackslash, delimiter, escapedDelimiter, isByteString, false)
+}
+
+func (g *Generator) escapeStrOpts(text string, escapeBackslash bool, delimiter string, escapedDelimiter string, isByteString bool, isBytes bool) string {
 	var supportsEscapeSequences bool
 	if isByteString {
 		supportsEscapeSequences = g.d.S.BYTE_STRINGS_SUPPORT_ESCAPED_SEQUENCES
@@ -483,6 +559,27 @@ func (g *Generator) escapeStr(text string, escapeBackslash bool, delimiter strin
 			b.WriteString(ch)
 		}
 		text = b.String()
+
+		if isBytes && len(g.d.T.NUMERIC_ESCAPES["x"]) > 0 {
+			// Escape high bytes so they aren't re-encoded as UTF-8 characters.
+			var hb strings.Builder
+			changed := false
+			for i, r := range text {
+				if r >= 0x80 && r <= 0xff {
+					if !changed {
+						hb.Grow(len(text) + 8)
+						hb.WriteString(text[:i])
+						changed = true
+					}
+					fmt.Fprintf(&hb, "\\x%02x", r)
+				} else if changed {
+					hb.WriteRune(r)
+				}
+			}
+			if changed {
+				text = hb.String()
+			}
+		}
 	}
 
 	if delimiter == "" {
@@ -643,7 +740,12 @@ func (g *Generator) resolveOrderedForNullOrderingSimulation(expression *Expr) *E
 		return nil
 	}
 
-	ancestor := expression.FindAncestor(KSelect, KWindow)
+	// Only a query's own ORDER BY can reference its projection aliases
+	order := expression.Parent()
+	var ancestor *Expr
+	if order.IsA(KOrder) {
+		ancestor = order.Parent()
+	}
 	if !ancestor.IsA(KSelect) {
 		return nil
 	}
@@ -851,8 +953,8 @@ func (g *Generator) queryModifiers(expression *Expr, sqls ...string) string {
 	parts = append(parts, g.sqlKey(expression, "order"))
 	parts = append(parts, g.offsetLimitModifiers(expression, limit.IsA(KFetch), limit)...)
 	parts = append(parts, g.afterLimitModifiers(expression)...)
-	parts = append(parts, g.optionsModifier(expression))
 	parts = append(parts, g.sqlKey(expression, "for_"))
+	parts = append(parts, g.optionsModifier(expression))
 	return gchunkBCsv("", parts...)
 }
 

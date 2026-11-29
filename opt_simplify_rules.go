@@ -1499,7 +1499,7 @@ func (s *Simplifier) simplifyDatetrunc(expression *Expr) *Expr {
 		date, ok := smpExtractDate(this)
 		if ok && expression.ArgE("unit") != nil {
 			return smpDateLiteral(
-				smpDatetimeFloor(date, pyLower(expression.ArgE("unit").Name()), s.dialect),
+				smpDatetimeFloor(date, smpTruncUnit(expression.ArgE("unit"), s.dialect), s.dialect),
 				truncType,
 			)
 		}
@@ -1515,7 +1515,7 @@ func (s *Simplifier) simplifyDatetrunc(expression *Expr) *Expr {
 		}
 
 		truncArg := l.This()
-		unit := pyLower(l.ArgE("unit").Name())
+		unit := smpTruncUnit(l.ArgE("unit"), s.dialect)
 		date, ok := smpExtractDate(r)
 
 		if !ok {
@@ -1540,7 +1540,7 @@ func (s *Simplifier) simplifyDatetrunc(expression *Expr) *Expr {
 			}
 		}
 		if len(rs) > 0 && allPredicates && l.IsA(KDateTrunc, KTimestampTrunc) {
-			unit := pyLower(l.ArgE("unit").Name())
+			unit := smpTruncUnit(l.ArgE("unit"), s.dialect)
 
 			var ranges []smpDateRange
 			for _, r := range rs {

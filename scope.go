@@ -912,12 +912,17 @@ func traverseUDTFsInto(scope *Scope, out *[]*Scope) {
 
 // WalkInScope mirrors sqlglot.optimizer.scope.walk_in_scope.
 func WalkInScope(expression *Expr, prune func(*Expr) bool) iter.Seq[*Expr] {
+	return WalkInScopeOpts(expression, prune, false)
+}
+
+// WalkInScopeOpts mirrors sqlglot.optimizer.scope.walk_in_scope(..., include_udtfs=...).
+func WalkInScopeOpts(expression *Expr, prune func(*Expr) bool, includeUDTFs bool) iter.Seq[*Expr] {
 	return func(yield func(*Expr) bool) {
-		walkInScopeImpl(expression, prune, yield)
+		walkInScopeImpl(expression, prune, includeUDTFs, yield)
 	}
 }
 
-func walkInScopeImpl(expression *Expr, prune func(*Expr) bool, yield func(*Expr) bool) bool {
+func walkInScopeImpl(expression *Expr, prune func(*Expr) bool, includeUDTFs bool, yield func(*Expr) bool) bool {
 	var buf [32]*Expr
 	stack := append(buf[:0], expression)
 	for len(stack) > 0 {
@@ -934,12 +939,19 @@ func walkInScopeImpl(expression *Expr, prune func(*Expr) bool, yield func(*Expr)
 			if node.IsA(KSubquery, KUDTF) {
 				for _, key := range []string{"joins", "laterals", "pivots"} {
 					for _, a := range node.ArgL(key) {
-						if !walkInScopeImpl(a, nil, yield) {
+						if !walkInScopeImpl(a, nil, includeUDTFs, yield) {
 							return false
 						}
 					}
 				}
 			}
+			continue
+		}
+		if !includeUDTFs &&
+			node != expression &&
+			node != nil &&
+			node.IsA(KUDTF) &&
+			(node.Kind() == KLateral || node.Parent().IsA(KFrom, KJoin)) {
 			continue
 		}
 		if prune != nil && prune(node) {
@@ -956,8 +968,13 @@ func walkInScopeImpl(expression *Expr, prune func(*Expr) bool, yield func(*Expr)
 
 // FindAllInScope mirrors sqlglot.optimizer.scope.find_all_in_scope.
 func FindAllInScope(expression *Expr, kinds ...Kind) iter.Seq[*Expr] {
+	return FindAllInScopeOpts(expression, false, kinds...)
+}
+
+// FindAllInScopeOpts mirrors sqlglot.optimizer.scope.find_all_in_scope(..., include_udtfs=...).
+func FindAllInScopeOpts(expression *Expr, includeUDTFs bool, kinds ...Kind) iter.Seq[*Expr] {
 	return func(yield func(*Expr) bool) {
-		for node := range WalkInScope(expression, nil) {
+		for node := range WalkInScopeOpts(expression, nil, includeUDTFs) {
 			if node.IsA(kinds...) {
 				if !yield(node) {
 					return

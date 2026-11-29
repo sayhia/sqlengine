@@ -94,7 +94,7 @@ func TestQualifyMatchesPython(t *testing.T) {
 		{dialect: "", sql: "SELECT a AS x, x + 1 AS y FROM t WHERE x > 1 GROUP BY 1 ORDER BY 2", schema: s1, want: "SELECT \"t\".\"a\" AS \"x\", \"t\".\"a\" + 1 AS \"y\" FROM \"t\" AS \"t\" WHERE \"t\".\"a\" > 1 GROUP BY \"t\".\"a\" ORDER BY \"y\""},
 		{dialect: "", sql: "WITH c(x) AS (SELECT a FROM t) SELECT * FROM c", schema: s1, want: "WITH \"c\" AS (SELECT \"t\".\"a\" AS \"x\" FROM \"t\" AS \"t\") SELECT \"c\".\"x\" AS \"x\" FROM \"c\" AS \"c\""},
 		{dialect: "", sql: "SELECT s.a FROM (SELECT a FROM t) AS s JOIN u ON s.a = u.a", schema: s1, want: "SELECT \"s\".\"a\" AS \"a\" FROM (SELECT \"t\".\"a\" AS \"a\" FROM \"t\" AS \"t\") AS \"s\" JOIN \"u\" AS \"u\" ON \"s\".\"a\" = \"u\".\"a\""},
-		{dialect: "", sql: "SELECT 1 FROM (t1 JOIN t2) AS t", schema: nil, want: "SELECT 1 AS \"1\" FROM (SELECT * FROM \"t1\" AS \"t1\", \"t2\" AS \"t2\") AS \"t\""},
+		{dialect: "", sql: "SELECT 1 FROM (t1 JOIN t2) AS t", schema: nil, want: "SELECT 1 AS \"1\" FROM (SELECT * FROM \"t1\" AS \"t1\" CROSS JOIN \"t2\" AS \"t2\") AS \"t\""},
 		{dialect: "", sql: "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE c = t.a)", schema: s1, want: "SELECT \"t\".\"a\" AS \"a\" FROM \"t\" AS \"t\" WHERE EXISTS(SELECT 1 AS \"1\" FROM \"u\" AS \"u\" WHERE \"u\".\"c\" = \"t\".\"a\")"},
 		{dialect: "", sql: "SELECT a FROM t UNION SELECT c FROM u ORDER BY 1", schema: s1, want: "SELECT \"t\".\"a\" AS \"a\" FROM \"t\" AS \"t\" UNION SELECT \"u\".\"c\" AS \"c\" FROM \"u\" AS \"u\" ORDER BY \"a\""},
 		{dialect: "", sql: "SELECT a FROM t", schema: qtSchema("db", qtSchema("t", qtSchema("a", "INT"))), db: "db", noIdentify: true, want: "SELECT t.a AS a FROM db.t AS t"},

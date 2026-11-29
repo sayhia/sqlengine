@@ -83,11 +83,11 @@ func annCoerceDateLiteral(l *Expr, unit *Expr) DType {
 }
 
 func annCoerceDate(l *Expr, unit *Expr) any {
-	if !annIsDateUnit(unit) {
+	if l.IsTypeOf(DT_DATE) && !annIsDateUnit(unit) {
 		return DT_DATETIME
 	}
 	if t := l.Type(); t != nil {
-		return t.Arg("this")
+		return t
 	}
 	return DT_UNKNOWN
 }
@@ -155,6 +155,7 @@ var (
 	annCoercesOnce            sync.Once
 	annBaseCoercesTo          map[DType]DTypeSet // _COERCES_TO before BigQuery is imported
 	annBigQueryCoercesTo      map[DType]DTypeSet
+	annDuckDBCoercesTo        map[DType]DTypeSet
 	annHiveCoercesTo          map[DType]DTypeSet
 	annDatabricksCoercesTo    map[DType]DTypeSet
 	annBinaryCoercionsDefault map[[2]DType]annBinaryCoercion
@@ -171,6 +172,23 @@ func annInitCoercions() {
 		mutated[DT_VARCHAR] = mutated[DT_VARCHAR].With(DT_DATE, DT_DATETIME, DT_TIME, DT_TIMESTAMP, DT_TIMESTAMPTZ)
 		annBigQueryCoercesTo = annCopyCoercesTo(mutated)
 		annBigQueryCoercesTo[DT_BIGDECIMAL] = newDTypeSet(DT_DOUBLE)
+
+		// sqlglot/dialects/duckdb.py
+		annDuckDBCoercesTo = annCopyCoercesTo(annBaseCoercesTo)
+		annDuckDBCoercesTo[DT_INT128] = annBaseCoercesTo[DT_BIGINT].With(DT_BIGNUM)
+		annDuckDBCoercesTo[DT_UINT128] = DataType_FLOAT_TYPES.With(DT_BIGNUM)
+		annDuckDBCoercesTo[DT_FLOAT] = annBaseCoercesTo[DT_FLOAT].With(DT_BIGNUM)
+		annDuckDBCoercesTo[DT_BIGNUM] = newDTypeSet(DT_DOUBLE)
+		for _, dtype := range DataType_SIGNED_INTEGER_TYPES.Items() {
+			if baseSet, ok := annBaseCoercesTo[dtype]; ok {
+				annDuckDBCoercesTo[dtype] = baseSet.With(DT_INT128, DT_BIGNUM)
+			}
+		}
+		for _, dtype := range DataType_UNSIGNED_INTEGER_TYPES.Items() {
+			if dtype != DT_UINT128 {
+				annDuckDBCoercesTo[dtype] = newDTypeSet(DT_UINT128, DT_BIGNUM)
+			}
+		}
 
 		// sqlglot/dialects/hive.py: support only the non-ANSI mode (default for Hive, Spark2, Spark)
 		annHiveCoercesTo = annCopyCoercesTo(annBaseCoercesTo)
@@ -207,6 +225,8 @@ func coercesToFor(d *Dialect) map[DType]DTypeSet {
 			return annBigQueryCoercesTo
 		case "databricks":
 			return annDatabricksCoercesTo
+		case "duckdb":
+			return annDuckDBCoercesTo
 		case "hive":
 			return annHiveCoercesTo
 		}
@@ -251,6 +271,11 @@ func annBuildBinaryCoercions() map[[2]DType]annBinaryCoercion {
 	return out
 }
 
+type annColType struct {
+	name string
+	typ  any
+}
+
 // TypeAnnotator mirrors sqlglot.optimizer.annotate_types.TypeAnnotator.
 type TypeAnnotator struct {
 	schema             *MappingSchema
@@ -268,10 +293,10 @@ type TypeAnnotator struct {
 	// Databricks and Spark ≥v3 actually support NULL (i.e., VOID) as a type
 	supportsNullType bool
 
-	// Maps an exp.SetOperation (e.g. UNION) to its projection types. This is computed if the
-	// exp.SetOperation is the expression of a scope source, as selecting from it multiple times
-	// would reprocess the entire subtree to coerce the types of its operands' projections
-	setopColumnTypes map[*Expr]*omap[any]
+	// Keep ordered output columns until a parent set operation consumes them. Source
+	// queries retain their results for subsequent column lookups.
+	setopColumnTypes   map[*Expr][]annColType
+	tableColumnAliases map[*Expr]map[string]string
 
 	// When set to False, this enables partial annotation by skipping already-annotated nodes
 	overwriteTypes bool
@@ -308,7 +333,8 @@ func newTypeAnnotator(schema *MappingSchema, expressionMetadata ExprMetadataType
 		visited:            map[*Expr]struct{}{},
 		nullExpressions:    newAnnExprSet(),
 		supportsNullType:   dialect.S.SUPPORTS_NULL_TYPE,
-		setopColumnTypes:   map[*Expr]*omap[any]{},
+		setopColumnTypes:   map[*Expr][]annColType{},
+		tableColumnAliases: map[*Expr]map[string]string{},
 		overwriteTypes:     overwriteTypes,
 		scopeSourceSelects: map[annScopeSourceKey]*omap[any]{},
 	}
@@ -352,7 +378,8 @@ func init() {
 func (a *TypeAnnotator) clear() {
 	a.visited = map[*Expr]struct{}{}
 	a.nullExpressions = newAnnExprSet()
-	a.setopColumnTypes = map[*Expr]*omap[any]{}
+	a.setopColumnTypes = map[*Expr][]annColType{}
+	a.tableColumnAliases = map[*Expr]map[string]string{}
 	a.scopeSourceSelects = map[annScopeSourceKey]*omap[any]{}
 }
 
@@ -447,97 +474,57 @@ func (a *TypeAnnotator) getScopeSourceSelects(scope *Scope, sourceName string) *
 		selects = newOMap[any]()
 		source, hasSource := scope.Sources.Get(sourceName)
 
-		if hasSource && source.Scope != nil {
-			expression := source.Scope.Expression
-
-			if expression.IsA(KUDTF) {
-				var values []*Expr
-
-				if expression.IsA(KLateral) {
-					if expression.This().IsA(KExplode) {
-						values = []*Expr{expression.This().This()}
-					}
-				} else if expression.IsA(KUnnest) {
-					values = []*Expr{expression}
-				} else if !expression.IsA(KTableFromRows) {
-					values = seqGet(expression.Expressions(), 0).Expressions()
-				}
-
-				if len(values) == 0 {
-					return newOMap[any]()
-				}
-
-				aliasColumnNames := expression.AliasColumnNames()
-
-				var expType *Expr
-				if expression.IsA(KUnnest) {
-					expType = expression.Type()
-				} else if expression.IsA(KLateral) && expression.This().IsA(KExplode) {
-					expType = expression.This().Type()
-				}
-
-				var structType *Expr
-				if expType != nil && expType.IsTypeOf(DT_STRUCT) {
-					structType = expType
-				}
-
-				if structType != nil {
-					for _, colDef := range structType.Expressions() {
-						if colDef.IsA(KColumnDef) && colDef.ArgE("kind") != nil {
-							selects.Set(colDef.Name(), colDef.ArgE("kind"))
-						}
-					}
-				} else {
-					for i := 0; i < len(aliasColumnNames) && i < len(values); i++ {
-						selects.Set(aliasColumnNames[i], annT(values[i].Type()))
-					}
-				}
-			} else if expression.IsA(KSetOperation) &&
-				len(expression.This().Selects()) == len(expression.Expression().Selects()) {
-				selects = a.getSetopColumnTypes(expression)
-			} else if expression.IsA(KSelectable) {
-				for _, s := range expression.Selects() {
-					if s.Type() != nil {
-						selects.Set(s.AliasOrName(), s.Type())
-					}
-				}
-			}
-		} else {
-			var pivots []*Expr
-			if hasSource && source.Table.IsA(KTable) {
-				pivots = source.Table.ArgL("pivots")
-			} else {
-				pivots = scope.Pivots()
-			}
-			for _, pivot := range pivots {
-				if pivot.AliasOrName() == sourceName {
-					parent := pivot.Parent()
-					var parentSource Source
-					hasParentSource := false
-					if parent != nil {
-						parentSource, hasParentSource = scope.Sources.Get(parent.AliasOrName())
-					}
-
-					var srcTypes *omap[any]
-					if parent != nil && hasParentSource && parentSource.Scope != nil {
-						srcTypes = a.getScopeSourceSelects(scope, parent.AliasOrName())
-					} else if parent.IsA(KTable) {
-						srcTypes = a.schema.Find(parent, false, true)
-						if srcTypes.Len() == 0 {
-							srcTypes = newOMap[any]()
-						}
-					} else {
-						srcTypes = newOMap[any]()
-					}
-
-					if pivot.ArgB("unpivot") {
-						selects = a.getUnpivotColumnTypes(pivot, srcTypes)
-					} else {
-						selects = a.getPivotColumnTypes(pivot, srcTypes)
-					}
+		var pivots []*Expr
+		for _, pivot := range scope.Pivots() {
+			if pParent := pivot.Parent(); pParent != nil {
+				pList := pParent.ArgL("pivots")
+				if len(pList) > 0 && pList[len(pList)-1] == pivot && pivot.AliasOrName() == sourceName {
+					pivots = pList
 					break
 				}
 			}
+		}
+
+		if len(pivots) > 0 {
+			parent := pivots[len(pivots)-1].Parent()
+			var parentSource Source
+			hasParentSource := false
+			if parent != nil {
+				parentSource, hasParentSource = scope.Sources.Get(parent.AliasOrName())
+			}
+
+			if !(hasParentSource && parentSource.Scope != nil) && parent.IsA(KTable) && parent.ArgE("db") == nil {
+				// A chain aliased like the CTE it reads from shadows it in
+				// `scope.sources`, so reach for the CTE's scope directly
+				if cteSrc, okCTE := scope.CTESources.Get(parent.Name()); okCTE {
+					parentSource = cteSrc
+					hasParentSource = true
+				}
+			}
+
+			var srcTypes *omap[any]
+			if hasParentSource && parentSource.Scope != nil {
+				srcTypes = a.getSourceScopeSelects(parentSource.Scope)
+			} else if parent.IsA(KTable) {
+				srcTypes = a.schema.Find(parent, false, true)
+				if srcTypes.Len() == 0 {
+					srcTypes = newOMap[any]()
+				}
+			} else {
+				srcTypes = newOMap[any]()
+			}
+
+			for _, pivot := range pivots {
+				if pivot.ArgB("unpivot") {
+					srcTypes = a.getUnpivotColumnTypes(pivot, srcTypes)
+				} else {
+					srcTypes = a.getPivotColumnTypes(pivot, srcTypes)
+				}
+			}
+
+			selects = srcTypes
+		} else if hasSource && source.Scope != nil {
+			selects = a.getSourceScopeSelects(source.Scope)
 		}
 
 		a.scopeSourceSelects[key] = selects
@@ -546,57 +533,143 @@ func (a *TypeAnnotator) getScopeSourceSelects(scope *Scope, sourceName string) *
 	return selects
 }
 
-// annotateScope mirrors TypeAnnotator.annotate_scope.
-func (a *TypeAnnotator) annotateScope(scope *Scope) {
-	// isinstance(self.schema, MappingSchema) always holds in the Go port.
-	for _, tableColumn := range scope.TableColumns() {
-		source, _ := scope.Sources.Get(tableColumn.Name())
+func (a *TypeAnnotator) getSourceScopeSelects(source *Scope) *omap[any] {
+	expression := source.Expression
 
-		if source.Table.IsA(KTable) {
-			schema := a.schema.Find(source.Table, false, true)
-			if schema == nil {
-				continue
+	if source.IsCTE() {
+		// Recursive references can point to an unfinished UNION. Use its nearest resolved
+		// anchor prefix until the recursive branches have been annotated.
+		for expression.IsA(KSetOperation) {
+			if _, ok := a.setopColumnTypes[expression]; ok {
+				break
 			}
-
-			columnDefs := make([]*Expr, 0, schema.Len())
-			for _, c := range schema.Keys() {
-				v, _ := schema.Get(c)
-				kind, _ := v.(*Expr)
-				columnDefs = append(columnDefs, New(KColumnDef, "this", ToIdentifier(c, nil), "kind", kind))
-			}
-			structType := New(KDataType, "this", DT_STRUCT, "expressions", columnDefs, "nested", true)
-			a.setType(tableColumn, structType)
-		} else if source.Scope != nil && source.Scope.Expression.IsA(KQuery) &&
-			annQueryTypeOrUnknown(source.Scope.Expression).IsTypeOf(DT_STRUCT) {
-			queryType, _ := source.Scope.Expression.MetaGet("query_type").(*Expr)
-			a.setType(tableColumn, annT(queryType))
+			expression = expression.This().Unnest()
 		}
 	}
 
+	if expression.IsA(KUDTF) {
+		var values []*Expr
+		if expression.IsA(KLateral) {
+			if expression.This().IsA(KExplode) {
+				values = []*Expr{expression.This()}
+			}
+		} else if expression.IsA(KUnnest) {
+			values = []*Expr{expression}
+		} else if !expression.IsA(KTableFromRows) {
+			values = seqGet(expression.Expressions(), 0).Expressions()
+		}
+
+		if len(values) == 0 {
+			return newOMap[any]()
+		}
+
+		aliasColumnNames := expression.AliasColumnNames()
+		var elementType *Expr
+		if expression.IsA(KLateral, KUnnest) {
+			elementType = values[0].Type()
+		}
+
+		result := newOMap[any]()
+		if elementType != nil && elementType.IsTypeOf(DT_STRUCT) {
+			for _, colDef := range elementType.Expressions() {
+				if colDef.IsA(KColumnDef) && colDef.ArgE("kind") != nil {
+					result.Set(colDef.Name(), colDef.ArgE("kind"))
+				}
+			}
+			if expression.IsA(KLateral) {
+				for _, alias := range aliasColumnNames {
+					result.Set(alias, elementType)
+				}
+			}
+		} else if expression.IsA(KValues) {
+			columnTypes := make([]any, len(values))
+			for i := range columnTypes {
+				columnTypes[i] = DT_NULL
+			}
+			for _, row := range expression.Expressions() {
+				rowExprs := row.Expressions()
+				limit := len(columnTypes)
+				if len(rowExprs) < limit {
+					limit = len(rowExprs)
+				}
+				for i := 0; i < limit; i++ {
+					t := annT(rowExprs[i].Type())
+					if t == nil {
+						t = DT_UNKNOWN
+					}
+					columnTypes[i] = a.maybeCoerce(t, columnTypes[i])
+				}
+			}
+			for i := 0; i < len(aliasColumnNames) && i < len(columnTypes); i++ {
+				result.Set(aliasColumnNames[i], columnTypes[i])
+			}
+		} else {
+			for i := 0; i < len(aliasColumnNames) && i < len(values); i++ {
+				if values[i].Type() != nil {
+					result.Set(aliasColumnNames[i], values[i].Type())
+				}
+			}
+		}
+
+		if expression.IsA(KUnnest) {
+			if offset := expression.ArgE("offset"); offset.IsA(KIdentifier) {
+				result.Set(offset.Name(), DT_BIGINT)
+			}
+		}
+
+		return result
+	}
+
+	if expression.IsA(KSetOperation) {
+		out := newOMap[any]()
+		for _, ct := range a.getSetopColumnTypes(expression) {
+			out.Set(ct.name, ct.typ)
+		}
+		return out
+	}
+
+	if expression.IsA(KSelectable) {
+		out := newOMap[any]()
+		for _, s := range expression.Selects() {
+			if s.Type() != nil {
+				out.Set(s.AliasOrName(), s.Type())
+			}
+		}
+		return out
+	}
+
+	return newOMap[any]()
+}
+
+// annotateScope mirrors TypeAnnotator.annotate_scope.
+func (a *TypeAnnotator) annotateScope(scope *Scope) {
 	// Iterate through all the expressions of the current scope in post-order, and annotate
 	a.annotateExpression(scope.Expression, scope)
 	a.fixupOrderByAliases(scope)
 
 	if a.dialect.S.QUERY_RESULTS_ARE_STRUCTS && scope.Expression.IsA(KQuery) {
-		selects := scope.Expression.Selects()
-		columnDefs := make([]*Expr, 0, len(selects))
-		for _, sel := range selects {
-			var kind *Expr
-			if t := sel.Type(); t != nil {
-				kind = t.Copy()
+		delete(scope.Expression.Meta(), "query_type")
+		var columnTypes []annColType
+		if scope.Expression.IsA(KSetOperation) {
+			columnTypes = a.getSetopColumnTypes(scope.Expression)
+		} else {
+			for _, sel := range scope.Expression.Selects() {
+				columnTypes = append(columnTypes, annColType{name: sel.OutputName(), typ: annT(sel.Type())})
 			}
-			columnDefs = append(columnDefs, New(KColumnDef, "this", ToIdentifier(sel.OutputName(), nil), "kind", kind))
+		}
+
+		columnDefs := make([]*Expr, 0, len(columnTypes))
+		anyMissingOrUnknown := false
+		for _, ct := range columnTypes {
+			kind := annDataTypeBuild(ct.typ)
+			if kind == nil || kind.IsTypeOf(DT_UNKNOWN) {
+				anyMissingOrUnknown = true
+			}
+			columnDefs = append(columnDefs, New(KColumnDef, "this", ToIdentifier(ct.name, nil), "kind", kind))
 		}
 		structType := New(KDataType, "this", DT_STRUCT, "expressions", columnDefs, "nested", true)
 
-		anyUnknown := false
-		for _, cd := range structType.Expressions() {
-			if kind := cd.ArgE("kind"); kind != nil && kind.IsTypeOf(DT_UNKNOWN) {
-				anyUnknown = true
-				break
-			}
-		}
-		if !anyUnknown {
+		if len(structType.Expressions()) > 0 && !anyMissingOrUnknown {
 			// We don't use `_set_type` on purpose here. If we annotated the query directly, then
 			// using it in other contexts (e.g., ARRAY(<query>)) could result in incorrect type
 			// annotations, i.e., it shouldn't be interpreted as a STRUCT value.
@@ -642,7 +715,12 @@ func (a *TypeAnnotator) annotateExpression(expression *Expr, scope *Scope) {
 			continue
 		}
 
-		if scope != nil && expr.IsA(KColumn) && expr.TableName() != "" {
+		if scope != nil && expr.IsA(KTableColumn) {
+			a.annotateTableColumn(expr, scope)
+			continue
+		}
+
+		if scope != nil && expr.IsA(KColumn) && expr.TableName() != "" && !expr.IsStar() {
 			var source Source
 			found := false
 			sourceScope := scope
@@ -654,7 +732,25 @@ func (a *TypeAnnotator) annotateExpression(expression *Expr, scope *Scope) {
 			}
 
 			if found && source.Table.IsA(KTable) {
-				var tableColType any = a.schema.GetColumnType(source.Table, expr, "", nil, nil)
+				colAliases, ok := a.tableColumnAliases[source.Table]
+				if !ok {
+					colAliases = map[string]string{}
+					if aliasCols := source.Table.AliasColumnNames(); len(aliasCols) > 0 {
+						colNames := a.schema.ColumnNames(source.Table, false, nil, nil)
+						for i := 0; i < len(aliasCols) && i < len(colNames); i++ {
+							if _, exists := colAliases[aliasCols[i]]; !exists {
+								colAliases[aliasCols[i]] = colNames[i]
+							}
+						}
+					}
+					a.tableColumnAliases[source.Table] = colAliases
+				}
+				columnExpr := expr
+				if physicalName, ok := colAliases[expr.Name()]; ok {
+					columnExpr = New(KColumn, "this", ToIdentifier(physicalName, boolp(true)))
+				}
+
+				var tableColType any = a.schema.GetColumnType(source.Table, columnExpr, "", nil, nil)
 				if dt, ok := tableColType.(*Expr); ok && dt.IsTypeOf(DT_UNKNOWN) && source.Table.ArgB("pivots") {
 					tableColType = DT_UNKNOWN
 					ss := sourceScope
@@ -682,23 +778,7 @@ func (a *TypeAnnotator) annotateExpression(expression *Expr, scope *Scope) {
 				a.setType(expr, DT_UNKNOWN)
 			}
 
-			if expr.IsTypeOf(DT_JSON) {
-				if dotParts, _ := expr.MetaGet("dot_parts").([]string); len(dotParts) > 0 {
-					// JSON dot access is case sensitive across all dialects, so we need to undo the normalization.
-					i := 0
-					parent := expr.Parent()
-					for parent.IsA(KDot) {
-						if i >= len(dotParts) {
-							panic(&ValueError{Msg: "StopIteration"})
-						}
-						parent.Expression().Replace(ToIdentifier(dotParts[i], boolp(true)))
-						i++
-						parent = parent.Parent()
-					}
-
-					delete(expr.Meta(), "dot_parts")
-				}
-			}
+			a.restoreDotParts(expr)
 
 			if t := expr.Type(); t != nil {
 				if nullable, ok := t.Arg("nullable").(bool); ok && !nullable {
@@ -706,6 +786,10 @@ func (a *TypeAnnotator) annotateExpression(expression *Expr, scope *Scope) {
 				}
 			}
 			continue
+		}
+
+		if expr.IsA(KSetOperation) {
+			a.annotateSetOperation(expr)
 		}
 
 		spec := a.expressionMetadata[expr.Kind()]
@@ -717,7 +801,83 @@ func (a *TypeAnnotator) annotateExpression(expression *Expr, scope *Scope) {
 		} else {
 			a.setType(expr, DT_UNKNOWN)
 		}
+
+		a.restoreDotParts(expr)
 	}
+}
+
+func (a *TypeAnnotator) annotateTableColumn(expression *Expr, scope *Scope) {
+	source, hasSource := scope.Sources.Get(expression.Name())
+	var columnTypes *omap[any]
+	pivotMatched := false
+	for _, pivot := range scope.Pivots() {
+		if pivot.Alias() == expression.Name() {
+			pivotMatched = true
+			break
+		}
+	}
+	if pivotMatched {
+		columnTypes = a.getScopeSourceSelects(scope, expression.Name())
+	} else if hasSource && source.Scope != nil {
+		if qt, ok := source.Scope.Expression.MetaGet("query_type").(*Expr); ok && qt != nil && qt.IsTypeOf(DT_STRUCT) {
+			a.setType(expression, qt)
+			return
+		}
+	} else if hasSource && source.Table.IsA(KTable) {
+		columnTypes = a.schema.Find(source.Table, false, true)
+	}
+
+	if columnTypes != nil && columnTypes.Len() > 0 {
+		allKnown := true
+		colDefs := make([]*Expr, 0, columnTypes.Len())
+		for _, k := range columnTypes.Keys() {
+			v, _ := columnTypes.Get(k)
+			built := annDataTypeBuild(v)
+			if v == nil || built == nil || built.IsTypeOf(DT_UNKNOWN) {
+				allKnown = false
+				break
+			}
+			colDefs = append(colDefs, New(KColumnDef, "this", ToIdentifier(k, nil), "kind", built))
+		}
+		if allKnown {
+			a.setType(expression, New(KDataType, "this", DT_STRUCT, "expressions", colDefs, "nested", true))
+			return
+		}
+	}
+	a.setType(expression, DT_UNKNOWN)
+}
+
+func (a *TypeAnnotator) restoreDotParts(expr *Expr) {
+	dotParts, _ := expr.MetaGet("dot_parts").([]string)
+	if len(dotParts) == 0 || !expr.IsTypeOf(DT_JSON, DT_MAP, DT_VARIANT) {
+		if len(dotParts) > 0 {
+			if expr.IsTypeOf(DT_STRUCT) && expr.Parent().IsA(KDot) {
+				expr.Parent().Meta()["dot_parts"] = dotParts[1:]
+			}
+			if expr.Type() == nil || expr.IsTypeOf(DT_UNKNOWN) {
+				return
+			}
+			delete(expr.Meta(), "dot_parts")
+		}
+		return
+	}
+
+	parent := expr.Parent()
+	for _, part := range dotParts {
+		if !parent.IsA(KDot) {
+			break
+		}
+		identifier := parent.Expression()
+		if identifier.IsA(KIdentifier) {
+			identifier.Set("this", part)
+			identifier.Set("quoted", true)
+		} else {
+			identifier.Replace(ToIdentifier(part, boolp(true)))
+		}
+		parent = parent.Parent()
+	}
+
+	delete(expr.Meta(), "dot_parts")
 }
 
 // annPivotColType mirrors the `not source and scope.pivots and (col_type := ...)` branch of
@@ -784,19 +944,21 @@ func (a *TypeAnnotator) fixupOrderByAliases(scope *Scope) {
 func (a *TypeAnnotator) maybeCoerce(type1, type2 any) any {
 	var type1Value, type2Value any
 	if dt, ok := type1.(*Expr); ok && dt != nil {
-		if len(dt.Expressions()) > 0 {
+		d, isDT := dt.Arg("this").(DType)
+		if len(dt.Expressions()) > 0 || !isDT {
 			return dt
 		}
-		type1Value = dt.Arg("this")
+		type1Value = d
 	} else if !ok {
 		type1Value = type1
 	}
 
 	if dt, ok := type2.(*Expr); ok && dt != nil {
-		if len(dt.Expressions()) > 0 {
+		d, isDT := dt.Arg("this").(DType)
+		if len(dt.Expressions()) > 0 || !isDT {
 			return dt
 		}
-		type2Value = dt.Arg("this")
+		type2Value = d
 	} else if !ok {
 		type2Value = type2
 	}
@@ -823,63 +985,88 @@ func (a *TypeAnnotator) maybeCoerce(type1, type2 any) any {
 	return type1Value
 }
 
-// getSetopColumnTypes mirrors TypeAnnotator._get_setop_column_types: computes the coerced column
-// types for a SetOperation (UNION, INTERSECT, EXCEPT, ...), coercing types across left and right
-// operands for all projections.
-func (a *TypeAnnotator) getSetopColumnTypes(setop *Expr) *omap[any] {
-	if cached, ok := a.setopColumnTypes[setop]; ok {
-		return cached
-	}
+func (a *TypeAnnotator) getSetopColumnTypes(expression *Expr) []annColType {
+	return a.setopColumnTypes[expression]
+}
 
-	colTypes := newOMap[any]()
-
-	// Validate that left and right have same number of projections
-	if !(setop.IsA(KSetOperation) &&
-		len(setop.This().Selects()) > 0 &&
-		len(setop.Expression().Selects()) > 0 &&
-		len(setop.This().Selects()) == len(setop.Expression().Selects())) {
-		return colTypes
-	}
-
-	// Process a chain / sub-tree of set operations
-	for setOp := range setop.Walk(true, func(n *Expr) bool { return !n.IsA(KSetOperation, KSubquery) }) {
-		if !setOp.IsA(KSetOperation) {
-			continue
-		}
-
-		setopCols := newOMap[any]()
-		if setOp.ArgB("by_name") {
-			rTypeBySelect := newOMap[any]()
-			for _, s := range setOp.Expression().Selects() {
-				rTypeBySelect.Set(s.AliasOrName(), annT(s.Type()))
-			}
-			for _, s := range setOp.This().Selects() {
-				rType, _ := rTypeBySelect.Get(s.AliasOrName())
-				if rType == nil {
-					rType = DT_UNKNOWN
-				}
-				setopCols.Set(s.AliasOrName(), a.maybeCoerce(annT(s.Type()), rType))
-			}
+func (a *TypeAnnotator) annotateSetOperation(expression *Expr) {
+	operands := make([][]annColType, 0, 2)
+	for _, op := range []*Expr{expression.This().Unnest(), expression.Expression().Unnest()} {
+		if op.IsA(KSetOperation) {
+			cols := a.setopColumnTypes[op]
+			delete(a.setopColumnTypes, op)
+			operands = append(operands, cols)
 		} else {
-			ls, rs := setOp.This().Selects(), setOp.Expression().Selects()
-			for i := 0; i < len(ls) && i < len(rs); i++ {
-				setopCols.Set(ls[i].AliasOrName(), a.maybeCoerce(annT(ls[i].Type()), annT(rs[i].Type())))
+			var cols []annColType
+			for _, s := range op.Selects() {
+				var t any = annT(s.Type())
+				if t == nil {
+					t = DT_UNKNOWN
+				}
+				cols = append(cols, annColType{name: s.AliasOrName(), typ: t})
 			}
+			operands = append(operands, cols)
 		}
+	}
+	left, right := operands[0], operands[1]
 
-		// Coerce intermediate results with the previously registered types, if they exist
-		for _, colName := range setopCols.Keys() {
-			colType, _ := setopCols.Get(colName)
-			prev, ok := colTypes.Get(colName)
-			if !ok {
-				prev = DT_NULL
+	var columns []annColType
+	if len(left) > 0 && len(right) > 0 {
+		if expression.ArgB("by_name") {
+			leftTypes := newOMap[any]()
+			for _, ct := range left {
+				leftTypes.Set(ct.name, ct.typ)
 			}
-			colTypes.Set(colName, a.maybeCoerce(colType, prev))
+			rightTypes := newOMap[any]()
+			for _, ct := range right {
+				rightTypes.Set(ct.name, ct.typ)
+			}
+			var names []string
+			if on := expression.ArgL("on"); len(on) > 0 {
+				for _, col := range on {
+					names = append(names, col.Name())
+				}
+			} else if kind, _ := expression.Arg("kind").(string); kind == "INNER" {
+				for _, name := range leftTypes.Keys() {
+					if _, ok := rightTypes.Get(name); ok {
+						names = append(names, name)
+					}
+				}
+			} else if side, _ := expression.Arg("side").(string); side == "LEFT" {
+				names = leftTypes.Keys()
+			} else {
+				merged := newOMap[any]()
+				for _, name := range leftTypes.Keys() {
+					merged.Set(name, nil)
+				}
+				for _, name := range rightTypes.Keys() {
+					merged.Set(name, nil)
+				}
+				names = merged.Keys()
+			}
+
+			for _, name := range names {
+				lt, okL := leftTypes.Get(name)
+				if !okL {
+					lt = DT_NULL
+				}
+				rt, okR := rightTypes.Get(name)
+				if !okR {
+					rt = DT_NULL
+				}
+				columns = append(columns, annColType{name: name, typ: a.maybeCoerce(lt, rt)})
+			}
+		} else if len(left) == len(right) {
+			for i := 0; i < len(left); i++ {
+				columns = append(columns, annColType{
+					name: left[i].name,
+					typ:  a.maybeCoerce(left[i].typ, right[i].typ),
+				})
+			}
 		}
 	}
 
-	a.setopColumnTypes[setop] = colTypes
-	return colTypes
+	a.setopColumnTypes[expression] = columns
 }
 
 func (a *TypeAnnotator) getUnpivotColumnTypes(pivot *Expr, srcTypes *omap[any]) *omap[any] {
@@ -908,7 +1095,13 @@ func (a *TypeAnnotator) getUnpivotColumnTypes(pivot *Expr, srcTypes *omap[any]) 
 			valCols = valExpr.Expressions()
 		}
 		for i := 0; i < len(valCols) && i < len(inCols); i++ {
-			newTypes.Set(valCols[i].OutputName(), annT(inCols[i].Type()))
+			inType := annT(inCols[i].Type())
+			if inCols[i].Type() == nil || inCols[i].Type().IsTypeOf(DT_UNKNOWN) {
+				if srcT, _ := srcTypes.Get(inCols[i].OutputName()); srcT != nil {
+					inType = srcT
+				}
+			}
+			newTypes.Set(valCols[i].OutputName(), inType)
 		}
 	}
 
@@ -931,6 +1124,33 @@ func (a *TypeAnnotator) getPivotColumnTypes(pivot *Expr, srcTypes *omap[any]) *o
 		panic(&OptimizeError{Msg: "Expected In expression for pivot field, got " + annPyTypeRepr(firstField)})
 	}
 
+	if cols := pivot.Arg("columns"); cols != nil {
+		if cl, ok := cols.([]*Expr); ok && len(cl) == 0 {
+			excluded := map[string]bool{}
+			for col := range pivot.FindAll(KColumn) {
+				excluded[col.Name()] = true
+			}
+			var passthrough []string
+			for _, name := range srcTypes.Keys() {
+				if !excluded[name] {
+					passthrough = append(passthrough, name)
+				}
+			}
+			aliases := pivot.AliasColumnNames()
+			out := newOMap[any]()
+			for i, name := range passthrough {
+				aliasName := name
+				if i < len(aliases) && aliases[i] != "" {
+					aliasName = aliases[i]
+				}
+				if t, _ := srcTypes.Get(name); t != nil {
+					out.Set(aliasName, t)
+				}
+			}
+			return out
+		}
+	}
+
 	pivotConstants := firstField.Expressions()
 
 	// The first agg_cols_offset entries are source columns that pass through the PIVOT unchanged;
@@ -939,6 +1159,14 @@ func (a *TypeAnnotator) getPivotColumnTypes(pivot *Expr, srcTypes *omap[any]) *o
 
 	var aggTypes []any
 	for _, agg := range pivot.Expressions() {
+		if agg.Type() == nil || agg.IsTypeOf(DT_UNKNOWN) {
+			agg = agg.Copy()
+			for col := range agg.FindAll(KColumn) {
+				t, _ := srcTypes.Get(col.Name())
+				a.setType(col, t)
+			}
+			a.annotateExpression(agg, nil)
+		}
 		if agg.IsA(KAlias) {
 			aggTypes = append(aggTypes, annT(agg.This().Type()))
 		} else {
@@ -986,12 +1214,24 @@ func (a *TypeAnnotator) annotateBinary(expression *Expr) *Expr {
 		return expression
 	}
 
-	leftType, lok := left.Type().Arg("this").(DType)
-	rightType, rok := right.Type().Arg("this").(DType)
+	var leftType, rightType DType
+	var lok, rok bool
+	if left.Type() != nil {
+		leftType, lok = left.Type().Arg("this").(DType)
+	}
+	if !lok {
+		leftType = DT_UNKNOWN
+	}
+	if right.Type() != nil {
+		rightType, rok = right.Type().Arg("this").(DType)
+	}
+	if !rok {
+		rightType = DT_UNKNOWN
+	}
 
 	if expression.IsA(KConnector, KPredicate) {
 		a.setType(expression, DT_BOOLEAN)
-	} else if fn, ok := a.binaryCoercions[[2]DType{leftType, rightType}]; ok && lok && rok {
+	} else if fn, ok := a.binaryCoercions[[2]DType{leftType, rightType}]; ok {
 		a.setType(expression, fn(left, right))
 	} else {
 		a.annotateByArgs(expression, left, right)
@@ -1022,9 +1262,9 @@ func (a *TypeAnnotator) annotateLiteral(expression *Expr) *Expr {
 	if expression.IsString() {
 		a.setType(expression, DT_VARCHAR)
 	} else if expression.IsInt() {
-		a.setType(expression, DT_INT)
+		a.setType(expression, a.dialect.IntLiteralType(expression))
 	} else {
-		a.setType(expression, DT_DOUBLE)
+		a.setType(expression, a.dialect.DecimalLiteralType(expression.ThisS()))
 	}
 
 	expression.Meta()["nonnull"] = true
@@ -1055,16 +1295,24 @@ func (a *TypeAnnotator) annotateByArgsFull(expression *Expr, promote bool, array
 		for _, expr := range expressions {
 			exprType := expr.Type()
 
-			if exprType.IsTypeOf(DT_UNKNOWN) {
+			if exprType == nil || exprType.IsTypeOf(DT_UNKNOWN) {
 				a.setType(expression, DT_UNKNOWN)
 				return expression
 			}
 
 			if nestedType != nil {
+				// Only resolve ARRAY<NULL>; preserve existing coercion for other nested types.
+				if nestedType.IsTypeOf(DT_ARRAY) &&
+					len(nestedType.Expressions()) > 0 &&
+					nestedType.Expressions()[0].IsTypeOf(DT_NULL) &&
+					exprType.IsTypeOf(DT_ARRAY) &&
+					len(exprType.Expressions()) > 0 {
+					nestedType = exprType
+				}
 				continue
 			}
 
-			// Stop coercing at the first nested data type found
+			// Prefer the first nested data type, resolving ARRAY<NULL> from later arrays.
 			if exprType.ArgB("nested") {
 				nestedType = exprType
 			} else if expr.IsA(KLiteral) {
@@ -1096,31 +1344,34 @@ func (a *TypeAnnotator) annotateByArgsFull(expression *Expr, promote bool, array
 				resultType = nonLiteralType
 			}
 		}
+		if resultType == nil {
+			resultType = a.maybeCoerce(nonLiteralType, literalType)
+		}
 	} else {
 		switch {
 		case literalType != nil:
 			resultType = literalType
 		case nonLiteralType != nil:
 			resultType = nonLiteralType
+		case array:
+			resultType = DT_NULL
 		default:
 			resultType = DT_UNKNOWN
 		}
 	}
 
-	if resultType == nil {
-		resultType = a.maybeCoerce(nonLiteralType, literalType)
-	}
 	a.setType(expression, resultType)
 
 	if promote {
-		if annDTypeIn(expression.Type().Arg("this"), DataType_INTEGER_TYPES) {
+		thisType := annThisOfType(resultType)
+		if annDTypeIn(thisType, DataType_INTEGER_TYPES) && thisType != DT_BIGNUM {
 			a.setType(expression, DT_BIGINT)
-		} else if annDTypeIn(expression.Type().Arg("this"), DataType_FLOAT_TYPES) {
+		} else if annDTypeIn(thisType, DataType_FLOAT_TYPES) {
 			a.setType(expression, DT_DOUBLE)
 		}
 	}
 
-	if array {
+	if array && !expression.IsTypeOf(DT_UNKNOWN) {
 		a.setType(expression, New(KDataType, "this", DT_ARRAY, "expressions", []*Expr{expression.Type()}, "nested", true))
 	}
 
@@ -1164,13 +1415,25 @@ func (a *TypeAnnotator) annotateBracket(expression *Expr) *Expr {
 	return expression
 }
 
-func (a *TypeAnnotator) annotateDiv(expression *Expr) *Expr {
-	leftType, rightType := expression.Left().Type().Arg("this"), expression.Right().Type().Arg("this")
+func (a *TypeAnnotator) annotateDiv(expression *Expr, coerceIntegerOperands bool) *Expr {
+	left, right := expression.Left(), expression.Right()
+	var leftType any = DT_UNKNOWN
+	if left.Type() != nil {
+		leftType = left.Type().Arg("this")
+	}
+	var rightType any = DT_UNKNOWN
+	if right.Type() != nil {
+		rightType = right.Type().Arg("this")
+	}
 
 	if expression.ArgB("typed") &&
 		annDTypeIn(leftType, DataType_INTEGER_TYPES) &&
 		annDTypeIn(rightType, DataType_INTEGER_TYPES) {
-		a.setType(expression, DT_BIGINT)
+		if coerceIntegerOperands {
+			a.setType(expression, a.maybeCoerce(leftType, rightType))
+		} else {
+			a.setType(expression, DT_BIGINT)
+		}
 	} else {
 		a.setType(expression, a.maybeCoerce(leftType, rightType))
 		if t := expression.Type(); t != nil && !annDTypeIn(t.Arg("this"), DataType_REAL_TYPES) {
@@ -1205,7 +1468,12 @@ func (a *TypeAnnotator) annotateDot(expression *Expr) *Expr {
 }
 
 func (a *TypeAnnotator) annotateExplode(expression *Expr) *Expr {
-	a.setType(expression, annT(seqGet(expression.This().Type().Expressions(), 0)))
+	inputType := expression.This().Type()
+	if inputType != nil && inputType.IsTypeOf(DT_ARRAY) {
+		a.setType(expression, annT(seqGet(inputType.Expressions(), 0)))
+	} else {
+		a.setType(expression, nil)
+	}
 	return expression
 }
 
@@ -1228,6 +1496,10 @@ func (a *TypeAnnotator) annotateSubquery(expression *Expr) *Expr {
 	query := expression.UnnestSubquery()
 
 	if query.IsA(KQuery) {
+		if kind, _ := query.Arg("kind").(string); kind == "STRUCT" {
+			a.setType(expression, query.MetaGet("query_type"))
+			return expression
+		}
 		selects := query.Selects()
 		if len(selects) == 1 {
 			a.setType(expression, annT(selects[0].Type()))
@@ -1248,6 +1520,10 @@ func (a *TypeAnnotator) annotateStructValue(expression *Expr) *Expr {
 
 	if alias := expression.ArgE("alias"); alias != nil {
 		this = alias.Copy()
+	} else if expression.IsA(KDot) {
+		if expression.Expression().IsA(KIdentifier) {
+			this = expression.Expression().Copy()
+		}
 	} else if expression.Expression() != nil {
 		// Case: STRUCT(key = value) or STRUCT(key := value)
 		this = expression.This().Copy()
@@ -1290,20 +1566,16 @@ func (a *TypeAnnotator) annotateMap(expression *Expr) *Expr {
 
 	mapType := New(KDataType, "this", DT_MAP)
 	if keys.IsA(KArray) && values.IsA(KArray) {
-		var keyType any = DT_UNKNOWN
-		if t := seqGet(keys.Type().Expressions(), 0); t != nil {
-			keyType = t
-		}
-		var valueType any = DT_UNKNOWN
-		if t := seqGet(values.Type().Expressions(), 0); t != nil {
-			valueType = t
+		keyType := seqGet(keys.Type().Expressions(), 0)
+		valueType := seqGet(values.Type().Expressions(), 0)
+
+		if keyType == nil || keyType.IsTypeOf(DT_UNKNOWN) || valueType == nil || valueType.IsTypeOf(DT_UNKNOWN) {
+			a.setType(expression, DT_UNKNOWN)
+			return expression
 		}
 
-		// A DataType never compares equal to a DType, so this only checks that both types exist.
-		if keyType != DT_UNKNOWN && valueType != DT_UNKNOWN {
-			mapType.Set("expressions", []*Expr{keyType.(*Expr), valueType.(*Expr)})
-			mapType.Set("nested", true)
-		}
+		mapType.Set("expressions", []*Expr{keyType, valueType})
+		mapType.Set("nested", true)
 	}
 
 	a.setType(expression, mapType)
@@ -1334,6 +1606,8 @@ func (a *TypeAnnotator) annotateExtract(expression *Expr) *Expr {
 		a.setType(expression, DT_TIME)
 	case part == "DATE":
 		a.setType(expression, DT_DATE)
+	case part == "DATETIME":
+		a.setType(expression, DT_DATETIME)
 	case BIGINT_EXTRACT_DATE_PARTS.Has(part):
 		a.setType(expression, DT_BIGINT)
 	default:
@@ -1384,6 +1658,13 @@ func annT(dt *Expr) any {
 		return nil
 	}
 	return dt
+}
+
+func annDataTypeBuild(v any) *Expr {
+	if v == nil {
+		return nil
+	}
+	return DataTypeBuild(v, nil, false, true)
 }
 
 // annThisOfType mirrors `t.this if isinstance(t, exp.DataType) else t`.

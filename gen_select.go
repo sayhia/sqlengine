@@ -137,7 +137,7 @@ func (g *Generator) schemaColumnsSQL(expression *Expr) string {
 }
 
 // star_sql (generator.py L3396).
-func (g *Generator) starSQL(expression *Expr) string {
+func (g *Generator) baseStarSQL(expression *Expr) string {
 	except := g.expressions(expression, exprsOpts{key: "except_", flat: true})
 	if except != "" {
 		except = g.seg(g.s.STAR_EXCEPT) + " (" + except + ")"
@@ -182,7 +182,7 @@ func (g *Generator) basePlaceholderSQL(expression *Expr) string {
 }
 
 // subquery_sql (generator.py L3421).
-func (g *Generator) subquerySQL(expression *Expr, sep string) string {
+func (g *Generator) baseSubquerySQL(expression *Expr, sep string) string {
 	alias := g.sqlKey(expression, "alias")
 	if alias != "" {
 		alias = sep + alias
@@ -266,13 +266,43 @@ func (g *Generator) whereSQL(expression *Expr) string {
 	return g.seg("WHERE") + g.sep1() + this
 }
 
-// window_sql (generator.py L3476).
+// window_sql (generator.py L3788).
 func (g *Generator) baseWindowSQL(expression *Expr) string {
+	thisExpr := expression.This()
+	if thisExpr.IsA(KVariance) &&
+		thisExpr.ArgB("single_value_returns_zero") &&
+		expression.Text("over") != "KEEP" &&
+		!g.s.VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE {
+		return g.varianceSQL(thisExpr, expression)
+	}
+
 	this := g.sqlKey(expression, "this")
 	partition := g.partitionBySQL(expression)
+	orderExpr := expression.ArgE("order")
+	if orderExpr == nil && len(g.s.WINDOW_FUNCS_REQUIRING_ORDER) > 0 && !expression.ArgB("alias") {
+		fn := thisExpr
+		if fn.IsA(KIgnoreNulls, KRespectNulls) {
+			fn = fn.This()
+		}
+		if fn != nil && slices.Contains(g.s.WINDOW_FUNCS_REQUIRING_ORDER, fn.Kind()) {
+			// Without an ordering all rows of a partition are peers, which is
+			// also the case when ordering by the partition keys themselves
+			partitionBy := expression.ArgL("partition_by")
+			var orderExprs []*Expr
+			if len(partitionBy) > 0 {
+				orderExprs = make([]*Expr, len(partitionBy))
+				for i, e := range partitionBy {
+					orderExprs[i] = e.Copy()
+				}
+			} else {
+				orderExprs = []*Expr{New(KNull)}
+			}
+			orderExpr = New(KOrder, "expressions", orderExprs)
+		}
+	}
 	order := ""
-	if o := expression.ArgE("order"); o != nil {
-		order = g.orderSQL(o, true)
+	if orderExpr != nil {
+		order = g.orderSQL(orderExpr, true)
 	}
 	spec := g.sqlKey(expression, "spec")
 	alias := g.sqlKey(expression, "alias")
@@ -297,6 +327,10 @@ func (g *Generator) baseWindowSQL(expression *Expr) string {
 	}
 
 	if partition == "" && order == "" && spec == "" && alias != "" {
+		// WINDOW w2 AS w1 is unparseable in DuckDB/Postgres; parens are required.
+		if expression.ArgKey() == "windows" {
+			return this + " (" + alias + ")"
+		}
 		return this + " " + alias
 	}
 
@@ -309,13 +343,18 @@ func (g *Generator) baseWindowSQL(expression *Expr) string {
 	return this + " (" + g.formatArgs(" ", args...) + ")"
 }
 
-// partition_by_sql (generator.py L3501).
+// partition_by_sql (generator.py L3837).
 func (g *Generator) partitionBySQL(expression *Expr) string {
 	partition := g.expressions(expression, exprsOpts{key: "partition_by", flat: true})
 	if partition != "" {
 		return "PARTITION BY " + partition
 	}
 	return ""
+}
+
+// partitionbyexcluding_sql (generator.py L3841).
+func (g *Generator) partitionbyexcludingSQL(expression *Expr) string {
+	return "EXCLUDING " + g.expressions(expression, exprsOpts{flat: true})
 }
 
 // windowspec_sql (generator.py L3505).
@@ -431,9 +470,21 @@ func (g *Generator) anySQL(expression *Expr) string {
 	return "ANY " + this
 }
 
-// exists_sql (generator.py L3579).
+// exists_sql (generator.py L3918).
 func (g *Generator) baseExistsSQL(expression *Expr) string {
-	return "EXISTS" + g.wrap(expression)
+	predicate := expression.Expression()
+	if predicate == nil {
+		return "EXISTS" + g.wrap(expression)
+	}
+
+	// Spark's EXISTS(array, lambda)
+	if g.s.CAN_IMPLEMENT_ARRAY_ANY {
+		filtered := New(KArrayFilter, "this", expression.This(), "expression", predicate)
+		return g.sql(New(KParen, "this", New(KNEQ, "this", New(KArraySize, "this", filtered), "expression", LiteralInt(0))))
+	}
+
+	g.unsupported("EXISTS with a lambda predicate is unsupported")
+	return g.functionFallbackSQL(expression)
 }
 
 // case_sql (generator.py L3582).
@@ -482,15 +533,28 @@ func (g *Generator) nextvalueforSQL(expression *Expr) string {
 	return "NEXT VALUE FOR " + g.sqlKey(expression, "this") + order
 }
 
-// extract_sql (generator.py L3612).
-func (g *Generator) baseExtractSQL(expression *Expr) string {
-	this := expression.This()
+// extract_date_part (generator.py L3972).
+func (g *Generator) extractDatePart(part *Expr) *Expr {
+	mapping := g.d.S.EXTRACT_DATE_PART_MAPPING
 	if g.s.NORMALIZE_EXTRACT_DATE_PARTS {
-		this = gchunkCMapDatePart(expression.This(), g.d)
+		if _, ok := mapping[strings.ToUpper(part.Name())]; !ok {
+			mapping = g.d.S.DATE_PART_MAPPING
+		}
 	}
+	if len(mapping) > 0 {
+		return mapDatePartWith(part, g.d, mapping)
+	}
+	return part
+}
+
+// extract_sql (generator.py L3982).
+func (g *Generator) baseExtractSQL(expression *Expr) string {
+	this := g.extractDatePart(expression.This())
 	var thisSQL string
 	if g.s.EXTRACT_ALLOWS_QUOTES {
 		thisSQL = g.sql(this)
+	} else if this.IsA(KWeekStart) {
+		thisSQL = g.weekstartName(this)
 	} else {
 		thisSQL = this.Name()
 	}

@@ -24,9 +24,28 @@ func (g *Generator) baseCollateSQL(expression *Expr) string {
 	return g.binary(expression, "COLLATE")
 }
 
-// command_sql (generator.py L4119).
+// command_sql (generator.py L4525).
 func (g *Generator) commandSQL(expression *Expr) string {
-	return g.sqlKey(expression, "this") + " " + pyStrip(expression.Text("expression"))
+	args := strings.TrimLeftFunc(expression.Text("expression"), pyIsSpaceRune)
+	return strings.TrimRight(g.sqlKey(expression, "this")+" "+args, " \t")
+}
+
+// optimize_sql (generator.py L4532).
+func (g *Generator) optimizeSQL(expression *Expr) string {
+	if !g.s.SUPPORTS_OPTIMIZE {
+		g.unsupported("OPTIMIZE is only supported in Databricks")
+	}
+	full := ""
+	if expression.ArgB("full") {
+		full = " FULL"
+	}
+	where := g.sqlKey(expression, "where")
+	columns := g.expressions(expression, exprsOpts{key: "zorder", flat: true})
+	zorder := ""
+	if columns != "" {
+		zorder = g.seg("ZORDER BY (" + columns + ")")
+	}
+	return "OPTIMIZE " + g.sqlKey(expression, "this") + full + where + zorder
 }
 
 // comment_sql (generator.py L4122).
@@ -118,9 +137,18 @@ func (g *Generator) baseRollbackSQL(expression *Expr) string {
 	return "ROLLBACK" + savepointSQL
 }
 
-// altercolumn_sql (generator.py L4169).
+// altercolumn_sql (generator.py L4588).
 func (g *Generator) baseAltercolumnSQL(expression *Expr) string {
 	this := g.sqlKey(expression, "this")
+
+	exists := ""
+	if expression.ArgB("exists") {
+		if g.s.SUPPORTS_ALTER_COLUMN_IF_EXISTS {
+			exists = " IF EXISTS"
+		} else {
+			g.unsupported("ALTER COLUMN IF EXISTS is not supported by this dialect")
+		}
+	}
 
 	dtype := g.sqlKey(expression, "dtype")
 	if dtype != "" {
@@ -136,22 +164,23 @@ func (g *Generator) baseAltercolumnSQL(expression *Expr) string {
 		if g.s.ALTER_SET_TYPE != "" {
 			alterSetType = g.s.ALTER_SET_TYPE + " "
 		}
-		return "ALTER COLUMN " + this + " " + alterSetType + dtype + collate + using
+		nullConstraint := g.alterColumnNullConstraintSQL(expression)
+		return "ALTER COLUMN" + exists + " " + this + " " + alterSetType + dtype + collate + using + nullConstraint
 	}
 
 	def := g.sqlKey(expression, "default")
 	if def != "" {
-		return "ALTER COLUMN " + this + " SET DEFAULT " + def
+		return "ALTER COLUMN" + exists + " " + this + " SET DEFAULT " + def
 	}
 
 	comment := g.sqlKey(expression, "comment")
 	if comment != "" {
-		return "ALTER COLUMN " + this + " COMMENT " + comment
+		return "ALTER COLUMN" + exists + " " + this + " COMMENT " + comment
 	}
 
 	visible := expression.Arg("visible")
 	if truthy(visible) {
-		return "ALTER COLUMN " + this + " SET " + genDPyStr(visible)
+		return "ALTER COLUMN" + exists + " " + this + " SET " + genDPyStr(visible)
 	}
 
 	allowNull := expression.Arg("allow_null")
@@ -166,10 +195,26 @@ func (g *Generator) baseAltercolumnSQL(expression *Expr) string {
 		if truthy(drop) {
 			keyword = "DROP"
 		}
-		return "ALTER COLUMN " + this + " " + keyword + " NOT NULL"
+		return "ALTER COLUMN" + exists + " " + this + " " + keyword + " NOT NULL"
 	}
 
-	return "ALTER COLUMN " + this + " DROP DEFAULT"
+	return "ALTER COLUMN" + exists + " " + this + " DROP DEFAULT"
+}
+
+// _alter_column_null_constraint_sql (generator.py L4635).
+func (g *Generator) alterColumnNullConstraintSQL(expression *Expr) string {
+	allowNull := expression.Arg("allow_null")
+	if allowNull == nil {
+		return ""
+	}
+	if !g.s.SUPPORTS_ALTER_COLUMN_NULLABILITY {
+		g.unsupported("ALTER COLUMN cannot set nullability along with a type")
+		return ""
+	}
+	if truthy(allowNull) {
+		return " NULL"
+	}
+	return " NOT NULL"
 }
 
 // modifycolumn_sql (generator.py L4205).
@@ -266,12 +311,12 @@ func (g *Generator) baseAltersetSQL(expression *Expr) string {
 	return "SET " + exprs
 }
 
-// alter_sql (generator.py L4260).
+// alter_sql (generator.py L4700).
 func (g *Generator) baseAlterSQL(expression *Expr) string {
 	actions := expression.ArgL("actions")
 
 	var actionsSQL string
-	if !g.d.S.ALTER_TABLE_ADD_REQUIRED_FOR_EACH_COLUMN && actions[0].IsA(KColumnDef) {
+	if !g.d.S.ALTER_TABLE_ADD_REQUIRED_FOR_EACH_COLUMN && len(actions) > 0 && actions[0].IsA(KColumnDef) {
 		actionsSQL = g.expressions(expression, exprsOpts{key: "actions", flat: true})
 		actionsSQL = "ADD " + actionsSQL
 	} else {
@@ -309,9 +354,22 @@ func (g *Generator) baseAlterSQL(expression *Expr) string {
 	if expression.ArgB("only") {
 		only = " ONLY"
 	}
-	options := g.expressions(expression, exprsOpts{key: "options"})
-	if options != "" {
-		options = ", " + options
+	options := expression.ArgL("options")
+	var regularOpts, partitionOpts []any
+	for _, o := range options {
+		if len(g.s.ALTER_PARTITION_OPTIONS) > 0 && o.IsA(g.s.ALTER_PARTITION_OPTIONS...) {
+			partitionOpts = append(partitionOpts, o)
+		} else {
+			regularOpts = append(regularOpts, o)
+		}
+	}
+	optionsSQL := g.expressions(nil, exprsOpts{sqls: regularOpts, hasSqls: true})
+	if optionsSQL != "" && actionsSQL != "" {
+		optionsSQL = ", " + optionsSQL
+	}
+	partitionsSQL := g.expressions(nil, exprsOpts{sqls: partitionOpts, hasSqls: true, sep: strp2(" "), flat: true})
+	if partitionsSQL != "" && (actionsSQL != "" || optionsSQL != "") {
+		partitionsSQL = " " + partitionsSQL
 	}
 	kind := g.sqlKey(expression, "kind")
 	notValid := ""
@@ -331,7 +389,7 @@ func (g *Generator) baseAlterSQL(expression *Expr) string {
 		this = " " + this
 	}
 
-	return "ALTER " + iceberg + kind + exists + only + this + onCluster + check + g.sep(" ") + actionsSQL + notValid + options + cascade
+	return "ALTER " + iceberg + kind + exists + only + this + onCluster + check + g.sep(" ") + actionsSQL + notValid + optionsSQL + partitionsSQL + cascade
 }
 
 // altersession_sql (generator.py L4306).
@@ -344,19 +402,30 @@ func (g *Generator) altersessionSQL(expression *Expr) string {
 	return keyword + " " + itemsSQL
 }
 
-// add_column_sql (generator.py L4311).
+// add_column_sql (generator.py L4763).
 func (g *Generator) baseAddColumnSQL(expression *Expr) string {
-	sql := g.sql(expression)
-	var columnText string
-	if expression.IsA(KSchema) {
-		columnText = " COLUMNS"
-	} else if expression.IsA(KColumnDef) && g.s.ALTER_TABLE_INCLUDE_COLUMN_KEYWORD {
-		columnText = " COLUMN"
+	columnText := ""
+	if g.s.ALTER_TABLE_INCLUDE_COLUMN_KEYWORD {
+		if expression.IsA(KColumnDef) {
+			columnText = " COLUMN"
+		} else if expression.IsA(KSchema) {
+			columnText = " COLUMNS"
+		}
+	}
+
+	var sql string
+	if expression.IsA(KSchema) && !g.s.ALTER_TABLE_ADD_COLUMNS_WRAPPED {
+		sql = g.expressions(expression, exprsOpts{flat: true})
 	} else {
-		columnText = ""
+		sql = g.sql(expression)
 	}
 
 	return "ADD" + columnText + " " + sql
+}
+
+// replacecolumns_sql (generator.py L4788).
+func (g *Generator) replacecolumnsSQL(expression *Expr) string {
+	return "REPLACE COLUMNS (" + g.expressions(expression, exprsOpts{flat: true}) + ")"
 }
 
 // droppartition_sql (generator.py L4322).
@@ -437,15 +506,18 @@ func (g *Generator) havingmaxSQL(expression *Expr) string {
 	return thisSQL + " HAVING " + kind + " " + expressionSQL
 }
 
-// intdiv_sql (generator.py L4366).
+// intdiv_sql (generator.py L4825).
 func (g *Generator) intdivSQL(expression *Expr) string {
-	return g.sql(
-		New(
-			KCast,
-			"this", New(KDiv, "this", expression.This(), "expression", expression.Expression()),
-			"to", New(KDataType, "this", DT_INT),
-		),
-	)
+	return g.truncatedDivSQL(expression.This(), expression.Expression())
+}
+
+// _truncated_div_sql (generator.py L4828).
+func (g *Generator) truncatedDivSQL(this *Expr, divisor *Expr) string {
+	div := New(KDiv, "this", this, "expression", divisor)
+	if g.s.CAST_TO_INT_ROUNDS {
+		div = New(KTrunc, "this", div)
+	}
+	return g.sql(New(KCast, "this", div, "to", New(KDataType, "this", DT_BIGINT)))
 }
 
 // dpipe_sql (generator.py L4374).
@@ -460,13 +532,18 @@ func (g *Generator) baseDpipeSQL(expression *Expr) string {
 	return g.binary(expression, "||")
 }
 
+// nullifZeroDivisor mirrors Generator.nullif_zero_divisor.
+func (g *Generator) nullifZeroDivisor(expression *Expr) {
+	if !g.d.S.SAFE_DIVISION && expression.ArgB("safe") {
+		divisor := expression.Right()
+		divisor.Replace(New(KNullif, "this", divisor.Copy(), "expression", LiteralInt(0)))
+	}
+}
+
 // div_sql (generator.py L4379).
 func (g *Generator) divSQL(expression *Expr) string {
 	l, r := expression.Left(), expression.Right()
-
-	if !g.d.S.SAFE_DIVISION && expression.ArgB("safe") {
-		r.Replace(New(KNullif, "this", r.Copy(), "expression", LiteralInt(0)))
-	}
+	g.nullifZeroDivisor(expression)
 
 	if g.d.S.TYPED_DIVISION && !expression.ArgB("typed") {
 		if !genDIsTypeSet(l, DataType_REAL_TYPES) && !genDIsTypeSet(r, DataType_REAL_TYPES) {
@@ -474,7 +551,11 @@ func (g *Generator) divSQL(expression *Expr) string {
 		}
 	} else if !g.d.S.TYPED_DIVISION && expression.ArgB("typed") {
 		if genDIsTypeSet(l, DataType_INTEGER_TYPES) && genDIsTypeSet(r, DataType_INTEGER_TYPES) {
-			return g.sql(genDCast(genDBinop(KDiv, l, r), DT_BIGINT, nil))
+			if (l.IsInt() || l.IsA(KCast)) && (r.IsInt() || r.IsA(KCast)) &&
+				(expression.ArgB("safe") || !g.s.SAFE_INT_DIVISION) {
+				return g.sql(New(KIntDiv, "this", l, "expression", expression.Right()))
+			}
+			return g.truncatedDivSQL(l, expression.Right())
 		}
 	}
 
@@ -549,15 +630,21 @@ func (g *Generator) gteSQL(expression *Expr) string {
 	return g.binary(expression, ">=")
 }
 
-// is_sql (generator.py L4442).
+// is_sql (generator.py L4908).
 func (g *Generator) baseIsSQL(expression *Expr) string {
+	negate := expression.ArgB("negate")
 	if !g.s.IS_BOOL_ALLOWED && expression.Expression().IsA(KBoolean) {
-		if expression.Expression().ArgB("this") {
+		positive := expression.Expression().ArgB("this") != negate
+		if positive {
 			return g.sql(expression.Arg("this"))
 		}
 		return g.sql(genDNot(expression.This(), true))
 	}
-	return g.binary(expression, "IS")
+	op := "IS"
+	if negate {
+		op = "IS NOT"
+	}
+	return g.binary(expression, op)
 }
 
 // _like_sql (generator.py L4449).
@@ -633,8 +720,11 @@ func (g *Generator) ilikeSQL(expression *Expr) string {
 	return g.likeSQL(expression, nil)
 }
 
-// match_sql (generator.py L4505).
+// match_sql (generator.py L4971).
 func (g *Generator) matchSQL(expression *Expr) string {
+	if expression.ArgB("kind") || expression.ArgB("analyzer") {
+		g.unsupported("MATCH variants and USING ANALYZER are not supported in this dialect")
+	}
 	return g.binary(expression, "MATCH")
 }
 
@@ -653,9 +743,18 @@ func (g *Generator) lteSQL(expression *Expr) string {
 	return g.binary(expression, "<=")
 }
 
-// mod_sql (generator.py L4517).
+// mod_sql (generator.py L4985).
 func (g *Generator) baseModSQL(expression *Expr) string {
-	return g.binary(expression, "%")
+	g.nullifZeroDivisor(expression)
+	this := g.sqlKey(expression, "this")
+	expr := g.sqlKey(expression, "expression")
+	sql := this + " " + g.maybeComment(g.s.MOD_OPERATOR, expression) + " " + expr
+
+	parent := expression.Parent()
+	if parent != nil && len(g.s.MOD_PAREN_PARENT_TYPES) > 0 && parent.IsA(g.s.MOD_PAREN_PARENT_TYPES...) && parent.Expression() == expression {
+		return "(" + sql + ")"
+	}
+	return sql
 }
 
 // mul_sql (generator.py L4520).

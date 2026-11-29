@@ -165,22 +165,24 @@ func (p *Parser) baseParseCommitOrRollback() *Expr {
 }
 
 // _parse_refresh (parser.py L8761).
-func (p *Parser) parseRefresh() *Expr {
+func (p *Parser) baseParseRefresh() *Expr {
+	start := p.prev
+
 	var kind string
-	if p.match(TK_TABLE) {
+	if p.matchTextSeq("EXTERNAL", "TABLE") {
+		kind = "EXTERNAL TABLE"
+	} else if p.match(TK_TABLE) {
 		kind = "TABLE"
 	} else if p.matchTextSeq("MATERIALIZED", "VIEW") {
 		kind = "MATERIALIZED VIEW"
-	} else {
-		kind = ""
 	}
 
 	this := p.parseString()
+	if kind == "" && !this.IsA(KLiteral) {
+		return p.parseAsCommand(start)
+	}
 	if this == nil {
 		this = p.parseTable(false, false, nil, false, false, false, false)
-	}
-	if kind == "" && !this.IsA(KLiteral) {
-		return p.parseAsCommand(p.prev)
 	}
 
 	return p.expression(New(KRefresh, "this", this, "kind", kind))
@@ -219,24 +221,33 @@ func (p *Parser) parseAddColumn() *Expr {
 
 // _parse_drop_column (parser.py L8796).
 func (p *Parser) baseParseDropColumn() *Expr {
-	var drop *Expr
-	if p.match(TK_DROP) {
-		drop = p.parseDrop(false)
+	if !p.match(TK_DROP) {
+		return nil
 	}
-	if drop != nil && !drop.IsA(KCommand) {
-		// drop.args.get("kind", "COLUMN")
-		var kind any = "COLUMN"
-		if drop.HasArgKey("kind") {
-			kind = drop.Arg("kind")
+
+	kind := ""
+	if !p.s.ALTER_DROP_REQUIRES_COLUMN {
+		index := p.index
+		p.parseExists(false)
+		if p.curr.Type != TK_COLUMN && p.curr.Type != TK_CONSTRAINT &&
+			p.matchSet(p.s.ID_VAR_TOKENS) &&
+			(!p.curr.ok() || p.matchNoAdvance(TK_COMMA) ||
+				p.matchTextSeqNoAdvance("CASCADE") || p.matchTextSeqNoAdvance("RESTRICT")) {
+			kind = "COLUMN"
 		}
-		drop.Set("kind", kind)
+		p.retreat(index)
 	}
-	return drop
+	return p.parseDropOpts(false, kind)
 }
 
 // _parse_alter_drop_action (parser.py L8802).
 func (p *Parser) baseParseAlterDropAction() *Expr {
-	return p.parseDropColumn()
+	drop := p.parseDropColumn()
+	if drop.IsA(KDrop) && drop.KindText() == "COLUMN" &&
+		!p.d.S.ALTER_TABLE_DROP_REQUIRED_FOR_EACH_COLUMN && p.match(TK_COMMA) {
+		drop.Set("tables", append(drop.ArgL("tables"), p.parseCSV(p.parseColumn, TK_COMMA)...))
+	}
+	return drop
 }
 
 // _parse_drop_partition (parser.py L8806)
@@ -253,7 +264,7 @@ func (p *Parser) parseDropPartition(exists bool) *Expr {
 func (p *Parser) parseAlterTableAdd() []*Expr {
 	parseAddAlteration := func() *Expr {
 		p.matchTextSeq("ADD")
-		if p.matchSetNoAdvance(p.s.ADD_CONSTRAINT_TOKENS) {
+		if p.matchSetNoAdvance(p.s.ADD_CONSTRAINT_TOKENS) || p.matchTextSetNoAdvance(p.s.ADD_CONSTRAINT_KEYWORDS) {
 			return p.expression(New(
 				KAddConstraint,
 				"expressions", p.parseCSV(p.parseConstraint, TK_COMMA),
@@ -302,34 +313,44 @@ func (p *Parser) baseParseAlterTableAlter() *Expr {
 	// Many dialects support the ALTER [COLUMN] syntax, so if there is no
 	// keyword after ALTER we default to parsing this statement
 	p.match(TK_COLUMN)
+	exists := p.parseExists(false)
+	var existsArg any
+	if exists {
+		existsArg = true
+	}
 	column := p.parseField(true, nil, false)
 
 	if p.matchPair(TK_DROP, TK_DEFAULT) {
-		return p.expression(New(KAlterColumn, "this", column, "drop", true))
+		return p.expression(New(KAlterColumn, "this", column, "drop", true, "exists", existsArg))
 	}
 	if p.matchPair(TK_SET, TK_DEFAULT) {
-		return p.expression(New(KAlterColumn, "this", column, "default", p.parseDisjunction()))
+		return p.expression(New(KAlterColumn, "this", column, "default", p.parseDisjunction(), "exists", existsArg))
 	}
 	if p.match(TK_COMMENT) {
-		return p.expression(New(KAlterColumn, "this", column, "comment", p.parseString()))
+		return p.expression(New(KAlterColumn, "this", column, "comment", p.parseString(), "exists", existsArg))
 	}
 	if p.matchTextSeq("DROP", "NOT", "NULL") {
-		return p.expression(New(KAlterColumn, "this", column, "drop", true, "allow_null", true))
+		return p.expression(New(KAlterColumn, "this", column, "drop", true, "allow_null", true, "exists", existsArg))
 	}
 	if p.matchTextSeq("SET", "NOT", "NULL") {
-		return p.expression(New(KAlterColumn, "this", column, "allow_null", false))
+		return p.expression(New(KAlterColumn, "this", column, "allow_null", false, "exists", existsArg))
 	}
 
 	if p.matchTextSeq("SET", "VISIBLE") {
-		return p.expression(New(KAlterColumn, "this", column, "visible", "VISIBLE"))
+		return p.expression(New(KAlterColumn, "this", column, "visible", "VISIBLE", "exists", existsArg))
 	}
 	if p.matchTextSeq("SET", "INVISIBLE") {
-		return p.expression(New(KAlterColumn, "this", column, "visible", "INVISIBLE"))
+		return p.expression(New(KAlterColumn, "this", column, "visible", "INVISIBLE", "exists", existsArg))
 	}
 
 	p.matchTextSeq("SET", "DATA")
-	p.matchTextSeq("TYPE")
-	dtype := p.parseTypes(false, false, true, false)
+	var dtype *Expr
+	if p.matchTextSeq("TYPE") || !p.s.ALTER_COLUMN_TYPE_REQUIRES_KEYWORD {
+		dtype = p.parseTypes(false, false, true, false)
+	}
+	if dtype == nil {
+		return nil
+	}
 	collate := chunkFAnd(p.match(TK_COLLATE), p.parseTerm)
 	using := chunkFAnd(p.match(TK_USING), p.parseDisjunction)
 	return p.expression(New(
@@ -338,6 +359,7 @@ func (p *Parser) baseParseAlterTableAlter() *Expr {
 		"dtype", dtype,
 		"collate", collate,
 		"using", using,
+		"exists", existsArg,
 	))
 }
 
@@ -450,14 +472,21 @@ func (p *Parser) baseParseAlterTableSet() *Expr {
 // _parse_alter_session (parser.py L8970)
 // Parse ALTER SESSION SET/UNSET statements.
 func (p *Parser) parseAlterSession() *Expr {
+	parseParameter := func() *Expr {
+		if id := p.parseIdentifier(); id != nil {
+			return id
+		}
+		return p.parseVar(false, &p.s.ID_VAR_TOKENS, false)
+	}
+
 	if p.match(TK_SET) {
-		expressions := p.parseCSV(func() *Expr { return p.parseSetItemAssignment("") }, TK_COMMA)
+		expressions := p.parseCSV(func() *Expr { return p.parseSetItemAssignmentOpts("", parseParameter) }, TK_COMMA)
 		return p.expression(New(KAlterSession, "expressions", expressions, "unset", false))
 	}
 
 	p.matchTextSeq("UNSET")
 	expressions := p.parseCSV(func() *Expr {
-		return p.expression(New(KSetItem, "this", p.parseIdVar(true, nil)))
+		return p.expression(New(KSetItem, "this", parseParameter()))
 	}, TK_COMMA)
 	return p.expression(New(KAlterSession, "expressions", expressions, "unset", true))
 }
@@ -484,33 +513,63 @@ func (p *Parser) parseAlter() *Expr {
 
 	var this, cluster *Expr
 	var check any
+	var parser parseAnyFn
 	if alterToken.Type == TK_SESSION {
 		this = nil
 		check = nil
 		cluster = nil
+		parser = p.s.ALTER_PARSERS[upperText(alterToken)]
 	} else {
 		this = p.parseTable(true, false, nil, false, false, p.s.ALTER_TABLE_PARTITIONS, false)
 		check = p.matchTextSeq("WITH", "CHECK")
 		if p.match(TK_ON) {
 			cluster = p.parseOnProperty()
 		}
-
-		if p.next.ok() {
-			p.advance(1)
+		if matchTextKeys(p, p.s.ALTER_PARSERS) {
+			parser = p.s.ALTER_PARSERS[upperText(p.prev)]
 		}
 	}
 
-	var parser parseAnyFn
-	if p.prev.ok() {
-		parser = p.s.ALTER_PARSERS[upperText(p.prev)]
+	var options []*Expr
+	if parser == nil && alterToken.Type == TK_TABLE && !p.s.ALTER_TABLE_REQUIRES_ACTION {
+		if props := p.tryParseExpr(func() *Expr { return p.parseProperties(false) }, false); props != nil {
+			options = props.Expressions()
+		}
 	}
+
+	var actions []*Expr
 	if parser != nil {
-		actions := chunkFEnsureList(parser(p))
+		actions = chunkFEnsureList(parser(p))
+	}
+	if len(actions) > 0 || len(options) > 0 {
+		for p.s.ALTER_TABLE_MIXED_ACTIONS && (p.match(TK_COMMA) || p.prev.Type == TK_COMMA) {
+			isPropKey := !p.s.TEXT_MATCH_EXCLUDED_TOKENS.Has(p.curr.Type) && hasUpperText(p.s.PROPERTY_PARSERS, p.curr.Text)
+			if !isPropKey && matchTextKeys(p, p.s.ALTER_PARSERS) {
+				nextParser := p.s.ALTER_PARSERS[upperText(p.prev)]
+				parsed := tryParse(p, func() []*Expr { return chunkFEnsureList(nextParser(p)) }, false, func(v []*Expr) bool { return len(v) == 0 })
+				if len(parsed) == 0 {
+					return p.parseAsCommand(start)
+				}
+				for _, act := range parsed {
+					if act.IsA(KCommand) {
+						return p.parseAsCommand(start)
+					}
+				}
+				actions = append(actions, parsed...)
+			} else if props := p.tryParseExpr(func() *Expr { return p.parseProperties(false) }, false); props != nil {
+				options = append(options, props.Expressions()...)
+			} else {
+				break
+			}
+		}
+
 		notValid := p.matchTextSeq("NOT", "VALID")
-		options := p.chunkFParsePropertyCSV()
+		if props := p.tryParseExpr(func() *Expr { return p.parseProperties(false) }, false); props != nil {
+			options = append(options, props.Expressions()...)
+		}
 		cascade := p.d.S.ALTER_TABLE_SUPPORTS_CASCADE && p.matchTextSeq("CASCADE")
 
-		if !p.curr.ok() && len(actions) > 0 {
+		if !p.curr.ok() {
 			return p.expression(New(
 				KAlter,
 				"this", this,
@@ -552,24 +611,27 @@ func (p *Parser) parseAnalyze() *Expr {
 		}
 	}
 
-	var this, innerExpression *Expr
+	var tablesAny any
+	var innerExpression *Expr
 
 	var kind any
 	if p.curr.ok() {
 		kind = upperText(p.curr)
 	}
 
-	if p.match(TK_TABLE) || p.match(TK_INDEX) {
-		this = p.parseTableParts(false, false, false, false)
+	if p.match(TK_TABLE) {
+		tablesAny = p.parseCSV(func() *Expr { return p.parseTableParts(false, false, false, false) }, TK_COMMA)
+	} else if p.match(TK_INDEX) {
+		tablesAny = p.parseTableParts(false, false, false, false)
 	} else if p.matchTextSeq("TABLES") {
 		if p.matchAny(TK_FROM, TK_IN) {
 			kind = fmt.Sprintf("%v %s", chunkFPyStrAny(kind), upperText(p.prev))
-			this = p.parseTable(true, false, nil, false, true, false, false)
+			tablesAny = p.parseTable(true, false, nil, false, true, false, false)
 		}
 	} else if p.matchTextSeq("DATABASE") {
-		this = p.parseTable(true, false, nil, false, true, false, false)
+		tablesAny = p.parseTable(true, false, nil, false, true, false, false)
 	} else if p.matchTextSeq("CLUSTER") {
-		this = p.parseTable(false, false, nil, false, false, false, false)
+		tablesAny = p.parseTable(false, false, nil, false, false, false, false)
 	} else if matchTextKeys(p, p.s.ANALYZE_EXPRESSION_PARSERS) {
 		// Try matching inner expr keywords before fallback to parse table.
 		kind = nil
@@ -577,7 +639,7 @@ func (p *Parser) parseAnalyze() *Expr {
 	} else {
 		// Empty kind  https://prestodb.io/docs/current/sql/analyze.html
 		kind = nil
-		this = p.parseTableParts(false, false, false, false)
+		tablesAny = p.parseCSV(func() *Expr { return p.parseTableParts(false, false, false, false) }, TK_COMMA)
 	}
 
 	partition := p.tryParseExpr(p.parsePartition, false)
@@ -601,7 +663,7 @@ func (p *Parser) parseAnalyze() *Expr {
 	return p.expression(New(
 		KAnalyze,
 		"kind", kind,
-		"this", this,
+		"tables", chunkFEnsureList(tablesAny),
 		"mode", mode,
 		"partition", partition,
 		"properties", properties,
@@ -778,6 +840,7 @@ func (p *Parser) parseAnalyzeHistogram() *Expr {
 
 // _parse_merge (parser.py L9211).
 func (p *Parser) parseMerge() *Expr {
+	schemaEvolution := p.matchTextSeq("WITH", "SCHEMA", "EVOLUTION")
 	p.match(TK_INTO)
 	target := p.parseTable(false, false, nil, false, false, false, false)
 
@@ -792,6 +855,10 @@ func (p *Parser) parseMerge() *Expr {
 	usingCond := chunkFAndList(p.match(TK_USING), p.parseUsingIdentifiers)
 	whens := p.parseWhenMatched()
 	returning := p.parseReturning()
+	var schemaEvoArg any
+	if schemaEvolution {
+		schemaEvoArg = true
+	}
 	return p.expression(New(
 		KMerge,
 		"this", target,
@@ -800,6 +867,7 @@ func (p *Parser) parseMerge() *Expr {
 		"using_cond", usingCond,
 		"whens", whens,
 		"returning", returning,
+		"schema_evolution", schemaEvoArg,
 	))
 }
 
@@ -825,7 +893,12 @@ func (p *Parser) parseWhenMatched() *Expr {
 
 		var then *Expr
 		if p.match(TK_INSERT) {
-			this := p.parseStar()
+			var this *Expr
+			if p.matchTextSeq("ALL", "BY", "NAME") {
+				this = Star()
+			} else {
+				this = p.parseStar()
+			}
 			if this != nil {
 				then = p.expression(New(KInsert, "this", this))
 			} else {
@@ -848,9 +921,11 @@ func (p *Parser) parseWhenMatched() *Expr {
 			expressions := p.parseStar()
 			if expressions != nil {
 				then = p.expression(New(KUpdate, "expressions", expressions))
+			} else if p.matchTextSeq("ALL", "BY", "NAME") {
+				then = p.expression(New(KUpdate, "expressions", []*Expr{Star()}))
 			} else {
 				updExpressions := chunkFAndList(p.match(TK_SET), func() []*Expr {
-					return p.parseCSV(p.parseEquality, TK_COMMA)
+					return p.parseCSV(p.parseUpdateAssignment, TK_COMMA)
 				})
 				where := p.parseWhere(false)
 				then = p.expression(New(
@@ -892,15 +967,24 @@ func (p *Parser) parseShow() *Expr {
 // _parse_set_item_assignment (parser.py L9291)
 // kind "" stands for Python None.
 func (p *Parser) parseSetItemAssignment(kind string) *Expr {
+	return p.parseSetItemAssignmentOpts(kind, nil)
+}
+
+func (p *Parser) parseSetItemAssignmentOpts(kind string, parseLeft func() *Expr) *Expr {
 	index := p.index
 
 	if (kind == "GLOBAL" || kind == "SESSION") && p.matchTextSeq("TRANSACTION") {
 		return p.parseSetTransaction(kind == "GLOBAL")
 	}
 
-	left := p.parsePrimary()
-	if left == nil {
-		left = p.parseColumn()
+	var left *Expr
+	if parseLeft != nil {
+		left = parseLeft()
+	} else {
+		left = p.parsePrimary()
+		if left == nil {
+			left = p.parseColumn()
+		}
 	}
 	assignmentDelimiter := p.matchTextSet(p.s.SET_ASSIGNMENT_DELIMITERS)
 
@@ -1006,10 +1090,25 @@ func (p *Parser) parseVarFromOptions(options OptionsType, raiseUnmatched bool) *
 
 // _parse_as_command (parser.py L9367).
 func (p *Parser) parseAsCommand(start *Token) *Expr {
+	return p.parseAsCommandOpts(start, false)
+}
+
+func (p *Parser) parseAsCommandOpts(start *Token, includeTrailingComments bool) *Expr {
 	for p.curr.ok() {
 		p.advance(1)
 	}
-	text := []rune(p.findSQL(start, p.prev))
+	raw := p.findSQL(start, p.prev)
+	if includeTrailingComments && p.prev.ok() && len(p.prev.Comments) > 0 && p.prev != start {
+		runes := p.runes()
+		end, hasEnd := p.chunkEnds[p.chunkIndex-1]
+		if !hasEnd || end > len(runes) {
+			end = len(runes)
+		}
+		if int(p.prev.End)+1 <= end {
+			raw += pySlice(runes, int(p.prev.End)+1, end)
+		}
+	}
+	text := []rune(raw)
 	size := len([]rune(start.Text))
 	if size > len(text) {
 		size = len(text)
@@ -1082,8 +1181,11 @@ func (p *Parser) parseDictRange(this string) *Expr {
 // _parse_comprehension (parser.py L9409).
 func (p *Parser) parseComprehension(this *Expr) *Expr {
 	index := p.index
-	expression := p.parseColumn()
-	position := chunkFAnd(p.match(TK_COMMA), p.parseColumn)
+	expression := p.parseIdVar(true, nil)
+	var position *Expr
+	if p.match(TK_COMMA) {
+		position = p.parseIdVar(true, nil)
+	}
 
 	if !p.match(TK_IN) {
 		p.retreat(index - 1)
@@ -1314,6 +1416,9 @@ func (p *Parser) parseCopyParameters() []*Expr {
 	options := []*Expr{}
 	for p.curr.ok() && !p.matchNoAdvance(TK_R_PAREN) {
 		option := p.parseVar(true, nil, false)
+		if option == nil {
+			break
+		}
 		prev := upperText(p.prev)
 
 		// Different dialects might separate options and values by white space, "=" and "AS"
@@ -1326,8 +1431,12 @@ func (p *Parser) parseCopyParameters() []*Expr {
 			// Snowflake FILE_FORMAT case, Databricks COPY & FORMAT options
 			param.Set("expressions", p.parseWrappedOptions())
 		} else if prev == "FILE_FORMAT" {
-			// T-SQL's external file format case
-			param.Set("expression", p.parseField(false, nil, false))
+			// T-SQL's external file format case, Snowflake's possibly qualified format name
+			fileFmt := p.parseString()
+			if fileFmt == nil {
+				fileFmt = p.parseTableParts(false, false, false, false)
+			}
+			param.Set("expression", fileFmt)
 		} else if prev == "FORMAT" && p.prev.Type == TK_ALIAS && p.matchTexts("AVRO", "JSON") {
 			param.Set("this", VarExpr("FORMAT AS "+upperText(p.prev)))
 			param.Set("expression", p.parseField(false, nil, false))
@@ -1472,9 +1581,14 @@ func (p *Parser) parseStarOps() *Expr {
 		return this
 	}
 
+	index := p.index
 	var ilike *Expr
 	if p.match(TK_ILIKE) {
 		ilike = p.parseString()
+	}
+	if ilike == nil {
+		// ILIKE without a string pattern is not a star filter, e.g. `* ILIKE (foo)`
+		p.retreat(index)
 	}
 
 	except := chunkFListOrNone(p.parseStarOp("EXCEPT", "EXCLUDE"))
@@ -1512,6 +1626,11 @@ func (p *Parser) parseGrantPrivilege() *Expr {
 	for p.curr.ok() && !p.matchSetNoAdvance(p.s.PRIVILEGE_FOLLOW_TOKENS) {
 		privilegeParts = append(privilegeParts, upperText(p.curr))
 		p.advance(1)
+	}
+
+	if len(privilegeParts) == 0 {
+		p.raiseError("Expected privilege", nil)
+		return nil
 	}
 
 	this := VarChecked(strings.Join(privilegeParts, " "))
@@ -1751,20 +1870,27 @@ func (p *Parser) baseBuildCast(strict bool, kv ...any) *Expr {
 	return p.expression(New(expClass, kv...))
 }
 
-// _parse_json_value (parser.py L10121).
+// _parse_json_value (parser.py L11048).
 func (p *Parser) parseJsonValue() *Expr {
+	return p.parseJsonValueOpts(true)
+}
+
+func (p *Parser) parseJsonValueOpts(jsonPath bool) *Expr {
 	this := p.parseBitwise()
 	p.match(TK_COMMA)
 	path := p.parseBitwise()
 
-	returning := chunkFAnd(p.match(TK_RETURNING), func() *Expr { return p.parseType(true, false) })
+	returning := chunkFAnd(p.match(TK_RETURNING), func() *Expr { return p.parseTypes(false, false, false, false) })
 
-	jsonPath := p.d.toJSONPath(path)
+	pathArg := path
+	if jsonPath {
+		pathArg = p.d.toJSONPath(path)
+	}
 	onCondition := p.parseOnCondition()
 	return p.expression(New(
 		KJSONValue,
 		"this", this,
-		"path", jsonPath,
+		"path", pathArg,
 		"returning", returning,
 		"on_condition", onCondition,
 	))
@@ -1842,28 +1968,19 @@ func (p *Parser) parseInitcap() *Expr {
 	return expr
 }
 
-// _parse_operator (parser.py L10185).
+// _parse_operator (parser.py L11113).
 func (p *Parser) parseOperator(this *Expr) *Expr {
-	for {
-		if !p.match(TK_L_PAREN) {
-			break
-		}
-
-		var opText strings.Builder
-		for p.curr.ok() && !p.match(TK_R_PAREN) {
-			opText.WriteString(p.curr.Text)
-			p.advance(1)
-		}
-		op := opText.String()
-
-		comments := p.prevComments
-		e := New(KOperator, "this", this, "operator", op, "expression", p.parseBitwise())
-		this = p.expressionC(e, comments)
-
-		if !p.match(TK_OPERATOR) {
-			break
-		}
+	if !p.match(TK_L_PAREN) {
+		p.retreat(p.index - 1)
+		return nil
 	}
 
-	return this
+	var opText strings.Builder
+	for p.curr.ok() && !p.match(TK_R_PAREN) {
+		opText.WriteString(p.curr.Text)
+		p.advance(1)
+	}
+
+	comments := p.prevComments
+	return p.expressionC(New(KOperator, "this", this, "operator", opText.String(), "expression", p.parseBitwise()), comments)
 }

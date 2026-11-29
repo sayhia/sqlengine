@@ -47,7 +47,7 @@ func (g *Generator) propertiesSQL(expression *Expr) string {
 }
 
 // root_properties (generator.py L2037).
-func (g *Generator) rootProperties(properties *Expr) string {
+func (g *Generator) baseRootProperties(properties *Expr) string {
 	if len(properties.Expressions()) > 0 {
 		return g.expressions(properties, exprsOpts{noIndent: true, sep: strp2(" ")})
 	}
@@ -92,32 +92,36 @@ func (g *Generator) baseLocateProperties(properties *Expr) propLocations {
 	return propertiesLocs
 }
 
-// property_name (generator.py L2071).
+// property_name (generator.py L2286).
 func (g *Generator) propertyName(expression *Expr, stringKey bool) string {
 	if expression.This().IsA(KDot) {
 		return g.sqlKey(expression, "this")
 	}
 	if stringKey {
-		return "'" + expression.Name() + "'"
+		return g.sql(LiteralString(expression.Name()))
 	}
 	return expression.Name()
 }
 
-// property_sql (generator.py L2076).
+// property_sql (generator.py L2291).
 func (g *Generator) propertySQL(expression *Expr) string {
 	if expression.Is(KProperty) {
 		return g.propertyName(expression, false) + "=" + g.sqlKey(expression, "value")
 	}
 
-	propertyName, ok := PROPERTY_TO_NAME[expression.Kind()]
+	propertyName := PROPERTY_TO_NAME[expression.Kind()]
 	if propertyName == "" {
 		g.unsupported("Unsupported property " + expression.Key())
-		if !ok {
-			propertyName = "None"
-		}
+		return ""
 	}
 
 	return propertyName + "=" + g.sqlKey(expression, "this")
+}
+
+// lockingstatement_sql (generator.py L2441).
+func (g *Generator) lockingstatementSQL(expression *Expr) string {
+	g.unsupported("LOCKING request modifier is not supported")
+	return g.sqlKey(expression, "expression")
 }
 
 // uuidproperty_sql (generator.py L2087).

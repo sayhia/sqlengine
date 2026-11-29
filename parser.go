@@ -45,6 +45,8 @@ type ParserSettings struct {
 	PRIMARY_PARSERS               map[TokenType]tokenParseFn
 	PLACEHOLDER_PARSERS           map[TokenType]parseFn
 	RANGE_PARSERS                 map[TokenType]rangeParseFn
+	JSON_OPERATORS                map[TokenType]columnOperatorFn
+	EXTRACT_FUNCTIONS             map[string]func([]*Expr) *Expr
 	PIPE_SYNTAX_TRANSFORM_PARSERS map[string]pipeTransformFn
 	PROPERTY_PARSERS              map[string]propertyParseFn
 	CONSTRAINT_PARSERS            map[string]parseFn
@@ -60,7 +62,8 @@ type ParserSettings struct {
 	ANALYZE_EXPRESSION_PARSERS    map[string]parseFn
 	DESCRIBE_QUALIFIER_PARSERS    map[string]parseFn
 
-	SHOW_TRIE *trie
+	STRING_AGG_DEFAULT_SEPARATOR_SET bool
+	SHOW_TRIE                        *trie
 	SET_TRIE  *trie
 
 	h parserHooks
@@ -88,6 +91,7 @@ type Parser struct {
 	prevComments   []string
 	pipeCteCounter int
 	chunks         [][]*Token
+	chunkEnds      map[int]int
 	chunkIndex     int
 	nodeCount      int
 
@@ -211,6 +215,7 @@ func (p *Parser) reset() {
 	p.prevComments = nil
 	p.pipeCteCounter = 0
 	p.chunks = nil
+	clear(p.chunkEnds)
 	p.chunkIndex = 0
 	p.nodeCount = 0
 }
@@ -384,6 +389,15 @@ func matchTextKeys[V any](p *Parser, m map[string]V) bool {
 
 // matchTextSeq mirrors Parser._match_text_seq(*texts).
 func (p *Parser) matchTextSeq(texts ...string) bool {
+	return p.matchTextSeqImpl(true, texts...)
+}
+
+// matchTextSeqNoAdvance mirrors Parser._match_text_seq(*texts, advance=False).
+func (p *Parser) matchTextSeqNoAdvance(texts ...string) bool {
+	return p.matchTextSeqImpl(false, texts...)
+}
+
+func (p *Parser) matchTextSeqImpl(advance bool, texts ...string) bool {
 	p.tick()
 	index := p.index
 	for _, text := range texts {
@@ -394,17 +408,24 @@ func (p *Parser) matchTextSeq(texts ...string) bool {
 			return false
 		}
 	}
-	return true
-}
-
-// matchTextSeqNoAdvance mirrors Parser._match_text_seq(*texts, advance=False).
-func (p *Parser) matchTextSeqNoAdvance(texts ...string) bool {
-	index := p.index
-	ok := p.matchTextSeq(texts...)
-	if ok {
+	if !advance {
 		p.retreat(index)
+	} else if len(texts) > 1 {
+		var comments []string
+		for i := index; i < p.index; i++ {
+			if len(p.tokens[i].Comments) > 0 {
+				comments = append(comments, p.tokens[i].Comments...)
+			}
+		}
+		if len(comments) > 0 {
+			for i := index; i < p.index; i++ {
+				p.tokens[i].Comments = nil
+			}
+			p.prev.Comments = comments
+			p.prevComments = comments
+		}
 	}
-	return ok
+	return true
 }
 
 func (p *Parser) isConnected() bool {
@@ -568,7 +589,7 @@ func (p *Parser) parseBatchStatements(parseMethod func(p *Parser) *Expr, sepFirs
 			return expressions
 		}
 		if len(expressions) > 0 && !p.next.ok() && p.match(TK_END) {
-			expressions = append(expressions, New(KEndStatement))
+			expressions = append(expressions, p.parseBatchEnd())
 			continue
 		}
 		expressions = append(expressions, parseMethod(p))
@@ -578,6 +599,10 @@ func (p *Parser) parseBatchStatements(parseMethod func(p *Parser) *Expr, sepFirs
 		p.checkErrors()
 	}
 	return expressions
+}
+
+func (p *Parser) baseParseBatchEnd() *Expr {
+	return New(KEndStatement)
 }
 
 func (p *Parser) parseImpl(parseMethod func(p *Parser) *Expr, rawTokens []*Token, sql string) []*Expr {
@@ -590,14 +615,37 @@ func (p *Parser) parseImpl(parseMethod func(p *Parser) *Expr, rawTokens []*Token
 	type span struct{ a, b int }
 	var spanBuf [4]span
 	spans := append(spanBuf[:0], span{})
-	for i, tok := range rawTokens {
+	for i := 0; i < total; i++ {
+		tok := rawTokens[i]
 		if tok.Type == TK_SEMICOLON {
+			if p.chunkEnds == nil {
+				p.chunkEnds = map[int]int{}
+			}
+			p.chunkEnds[len(spans)-1] = int(tok.Start)
 			if len(tok.Comments) > 0 {
 				all = append(all, tok)
 				spans = append(spans, span{len(all) - 1, len(all)})
 			}
 			if i < total-1 {
 				spans = append(spans, span{len(all), len(all)})
+			}
+		} else if tok.Type == TK_UESCAPE && spans[len(spans)-1].b > spans[len(spans)-1].a {
+			identifier := all[len(all)-1]
+			comments := append([]string(nil), identifier.Comments...)
+			comments = append(comments, tok.Comments...)
+			for i+1 < total && rawTokens[i+1].Type == TK_UESCAPE {
+				i++
+				tok = rawTokens[i]
+				comments = append(comments, tok.Comments...)
+			}
+			all[len(all)-1] = &Token{
+				Type:     TK_IDENTIFIER,
+				Text:     identifier.Text,
+				Line:     tok.Line,
+				Col:      tok.Col,
+				Start:    identifier.Start,
+				End:      tok.End,
+				Comments: comments,
 			}
 		} else {
 			all = append(all, tok)

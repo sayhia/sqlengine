@@ -450,12 +450,70 @@ func duckdbArrayRemoveAtSQL(g *Generator, e *Expr) string {
 	))
 }
 
+var duckdbRoundScaleIntegerTypes = func() []DType {
+	var out []DType
+	for _, dt := range DataType_INTEGER_TYPES.Items() {
+		if dt != DT_BIGNUM {
+			out = append(out, dt)
+		}
+	}
+	return out
+}()
+
 // duckdbArraySortSQL mirrors _array_sort_sql.
 func duckdbArraySortSQL(g *Generator, e *Expr) string {
-	if e.ArgB("expression") {
-		g.unsupported("DuckDB's ARRAY_SORT does not support a comparator.")
+	asc, _, nullsFirst, ok := arraySortOrder(e)
+	if !ok {
+		g.unsupported("LIST_SORT only takes literal orders")
+		return g.fn("LIST_SORT", e.This())
 	}
-	return g.fn("ARRAY_SORT", e.Arg("this"))
+	if !nullsFirst {
+		fn := "LIST_SORT"
+		if !asc {
+			fn = "ARRAY_REVERSE_SORT"
+		}
+		return g.fn(fn, e.This())
+	}
+	dir := "ASC"
+	if !asc {
+		dir = "DESC"
+	}
+	return g.fn("LIST_SORT", e.This(), LiteralString(dir), LiteralString("NULLS FIRST"))
+}
+
+// duckdbJSONConstructorSQL mirrors _json_constructor_sql.
+func duckdbJSONConstructorSQL(g *Generator, e *Expr) string {
+	duckdbUnsupportedArgs(g, e, "unique_keys", "return_type", "encoding", "strict")
+	if e.ArgS("null_handling") == "ABSENT ON NULL" {
+		g.unsupported("ABSENT ON NULL is not supported in DuckDB")
+	}
+	name := "JSON_OBJECT"
+	if e.IsA(KJSONArray) {
+		name = "JSON_ARRAY"
+	}
+	args := make([]any, 0, len(e.Expressions()))
+	for _, expr := range e.Expressions() {
+		args = append(args, expr)
+	}
+	return g.fn(name, args...)
+}
+
+// duckdbWeekTruncStartDow mirrors _week_trunc_start_dow.
+func duckdbWeekTruncStartDow(unit *Expr) (int, bool) {
+	if unit != nil && unit.IsA(KLiteral) && pyUpper(unit.Name()) == "ISOWEEK" {
+		return 1, true
+	}
+	return weekUnitToDow(unit)
+}
+
+// duckdbUnqualifyPivotColumns mirrors _unqualify_pivot_columns.
+func duckdbUnqualifyPivotColumns(expression *Expr) *Expr {
+	for _, clause := range expression.IterExpressions(false) {
+		if clause.ArgKey() != "this" && clause.ArgKey() != "with_" {
+			transformUnqualifyColumns(clause)
+		}
+	}
+	return expression
 }
 
 // duckdbArrayContainsSQL mirrors _array_contains_sql.
@@ -572,18 +630,18 @@ func duckdbStructSQL(g *Generator, e *Expr) string {
 	return "{" + csvArgs + "}"
 }
 
-// duckdbDatatypeSQL mirrors _datatype_sql.
+// duckdbDatatypeSQL mirrors datatype_sql.
 func duckdbDatatypeSQL(g *Generator, e *Expr) string {
 	if duckdbIsType(e, DT_ARRAY) {
 		return g.expressions(e, exprsOpts{flat: true}) + "[" + g.expressions(e, exprsOpts{key: "values", flat: true}) + "]"
 	}
 
 	// Modifiers are not supported for TIME, [TIME | TIMESTAMP] WITH TIME ZONE
-	if duckdbIsType(e, DT_TIME, DT_TIMETZ, DT_TIMESTAMPTZ) {
-		return dtypeValues[e.DTypeOf()]
+	if duckdbIsType(e, DT_TIME, DT_TIMETZ, DT_TIMESTAMPTZ, DT_TIMESTAMPLTZ) {
+		e.Set("expressions", nil)
 	}
 
-	return g.datatypeSQL(e)
+	return g.baseDatatypeSQL(e)
 }
 
 // duckdbJSONFormatSQL mirrors _json_format_sql.
@@ -785,12 +843,14 @@ func duckdbConnectByToRecursiveCte(expression *Expr) *Expr {
 
 	// Strip stale source table qualifiers in one pass; CTEs are child scopes so
 	// find_all_in_scope stays within the outer query only.
-	for col := range FindAllInScope(outerQuery, KColumn) {
+	for col := range FindAllInScopeOpts(outerQuery, true, KColumn) {
 		col.Set("table", nil)
 	}
 
 	return outerQuery
 }
+
+var duckdbFormatPercentRE = regexp.MustCompile(`%%|%s`)
 
 // duckdbSeqSQL mirrors _seq_sql.
 //
@@ -847,6 +907,13 @@ var duckdbWrappedJSONExtractExpressions = []Kind{KBinary, KBracket, KIn, KNot}
 
 // duckdbArrowJSONExtractSQL mirrors _arrow_json_extract_sql.
 func duckdbArrowJSONExtractSQL(g *Generator, e *Expr) string {
+	paths := e.Expressions()
+	if e.IsA(KJSONExtract) && len(paths) > 0 {
+		// JSON_EXTRACT with several paths (SQLite, MySQL) returns a JSON array of the results,
+		// which DuckDB builds from a list of paths
+		arr := New(KArray, "expressions", append([]*Expr{e.Expression()}, paths...))
+		return g.fn("TO_JSON", g.fn("JSON_EXTRACT", e.This(), arr))
+	}
 	arrowSQL := arrowJSONExtractSQL(g, e)
 	if !e.SameParent() && e.Parent().IsA(duckdbWrappedJSONExtractExpressions...) {
 		arrowSQL = g.wrap(arrowSQL)
@@ -878,7 +945,7 @@ func duckdbImplicitDatetimeCast(arg *Expr, typ DType) *Expr {
 // DuckDB's DATE_TRUNC('WEEK', ...) always returns Monday. To align to a different
 // start day, we shift the date before truncating.
 // Shift formula: Sunday (7) gets +1, others get (1 - start_dow).
-func duckdbBuildWeekTruncExpression(dateExpr *Expr, startDow int, preserveStartDay bool) *Expr {
+func duckdbBuildWeekTruncExpression(dateExpr *Expr, startDow int, preserveStartDay bool, castToDate bool) *Expr {
 	shiftDays := 1 - startDow
 	if startDow == 7 {
 		shiftDays = 1
@@ -896,7 +963,11 @@ func duckdbBuildWeekTruncExpression(dateExpr *Expr, startDow int, preserveStartD
 
 	if preserveStartDay {
 		interval := New(KInterval, "this", LiteralString(strconv.Itoa(-shiftDays)), "unit", VarExpr("DAY"))
-		return CastExpr(New(KDateAdd, "this", truncated, "expression", interval), DT_DATE, false, nil)
+		shiftedBack := New(KDateAdd, "this", truncated, "expression", interval)
+		if castToDate {
+			return CastExpr(shiftedBack, DT_DATE, false, nil)
+		}
+		return shiftedBack
 	}
 
 	return truncated
@@ -926,8 +997,8 @@ func duckdbDateDiffSQL(g *Generator, e *Expr) string {
 		e.Set("unit", LiteralString("WEEK"))
 
 		// Truncate both dates to week boundaries to respect input dialect semantics
-		this = duckdbBuildWeekTruncExpression(this, weekStart, false)
-		expr = duckdbBuildWeekTruncExpression(expr, weekStart, false)
+		this = duckdbBuildWeekTruncExpression(this, weekStart, false, true)
+		expr = duckdbBuildWeekTruncExpression(expr, weekStart, false, true)
 	}
 
 	return g.fn("DATE_DIFF", unitToStr(e, "DAY"), expr, this)
@@ -1319,7 +1390,7 @@ func duckdbScaleRoundingSQL(g *Generator, e *Expr, roundingFunc Kind) (string, b
 	}
 
 	nInt := decimals
-	if !(decimals.IsInt() || duckdbIsType(decimals, DataType_INTEGER_TYPES.Items()...)) {
+	if !(decimals.IsInt() || duckdbIsType(decimals, duckdbRoundScaleIntegerTypes...)) {
 		nInt = CastExpr(decimals, DT_INT, true, nil)
 	}
 
@@ -1496,6 +1567,9 @@ func duckdbExplodeToUnnestSQL(g *Generator, e *Expr) string {
 		}
 
 		transformedLateralExpr := New(KLateral, "this", selectExpr, "alias", aliasExpr)
+		if e.ArgB("outer") {
+			return g.sql(New(KJoin, "this", transformedLateralExpr, "side", "LEFT", "on", Boolean(true)))
+		}
 		crossJoinLateralExpr := New(KJoin, "this", transformedLateralExpr, "kind", "CROSS")
 
 		return g.sql(crossJoinLateralExpr)

@@ -14,26 +14,38 @@ type parserHooks struct {
 	parseAlterTableRename              func(p *Parser) *Expr
 	parseAlterTableSet                 func(p *Parser) *Expr
 	parseAssignment                    func(p *Parser) *Expr
+	parseBatchEnd                      func(p *Parser) *Expr
+	parseBitwise                       func(p *Parser) *Expr
+	parseFactorOperand                 func(p *Parser) *Expr
+	parseIs                            func(p *Parser, this *Expr) *Expr
+	parseIsRHS                         func(p *Parser, distinct bool) *Expr
+	parseStatement                     func(p *Parser) *Expr
+	parseStringAgg                     func(p *Parser) *Expr
 	parseBracket                       func(p *Parser, this *Expr) *Expr
 	parseBracketKeyValue               func(p *Parser, isMap bool) *Expr
 	parseCharsetName                   func(p *Parser) *Expr
 	parseCheckConstraint               func(p *Parser) *Expr
 	parseClusterProperty               func(p *Parser) *Expr
 	parseColumn                        func(p *Parser) *Expr
+	parseColumnConstraint              func(p *Parser) *Expr
 	parseColumnDef                     func(p *Parser, this *Expr, computedColumn bool) *Expr
 	parseColumnOps                     func(p *Parser, this *Expr) *Expr
 	parseCommitOrRollback              func(p *Parser) *Expr
+	parseConjunction                   func(p *Parser) *Expr
 	parseConnectWithPrior              func(p *Parser) *Expr
 	parseConstraint                    func(p *Parser) *Expr
 	parseConvert                       func(p *Parser, strict bool, safe bool) *Expr
 	parseCreate                        func(p *Parser) *Expr
 	parseCte                           func(p *Parser) *Expr
 	parseDcolon                        func(p *Parser) *Expr
+	parseDdlOnConflict                 func(p *Parser) *Expr
+	parseDdlSelect                     func(p *Parser) *Expr
 	parseDefiner                       func(p *Parser) *Expr
 	parseDescribe                      func(p *Parser) *Expr
 	parseDropColumn                    func(p *Parser) *Expr
 	parseExpression                    func(p *Parser) *Expr
 	parseExtract                       func(p *Parser) *Expr
+	parseFieldDef                      func(p *Parser) *Expr
 	parseFileLocation                  func(p *Parser) *Expr
 	parseForeignKey                    func(p *Parser) *Expr
 	parseFunction                      func(p *Parser, functions map[string]FuncBuilder, anonymous bool, optionalParens bool, anyToken bool) *Expr
@@ -53,27 +65,34 @@ type parserHooks struct {
 	parseLambda                        func(p *Parser, alias bool) *Expr
 	parseLambdaArg                     func(p *Parser) *Expr
 	parseLateral                       func(p *Parser) *Expr
+	parseLimit                         func(p *Parser, this *Expr, top bool, skipLimitToken bool) *Expr
 	parseOnProperty                    func(p *Parser) *Expr
 	parseParameter                     func(p *Parser) *Expr
 	parsePartition                     func(p *Parser) *Expr
 	parsePartitionAndOrder             func(p *Parser) ([]*Expr, *Expr)
 	parsePartitionedBy                 func(p *Parser) *Expr
+	parsePivot                         func(p *Parser) *Expr
 	parsePivotAggregation              func(p *Parser) *Expr
 	parsePosition                      func(p *Parser, haystackFirst bool) *Expr
 	parsePrimary                       func(p *Parser) *Expr
 	parsePrimaryKey                    func(p *Parser, wrappedOptional bool, inProps bool, namedPrimaryKey bool) *Expr
 	parsePrimaryKeyPart                func(p *Parser) *Expr
 	parseProjections                   func(p *Parser) ([]*Expr, []*Expr)
+	parseProperty                      func(p *Parser) any
 	parsePropertyBefore                func(p *Parser) any
+	parseRangeOpts                     func(p *Parser, this *Expr, parseIs bool) *Expr
+	parseRefresh                       func(p *Parser) *Expr
 	parseReturns                       func(p *Parser) *Expr
 	parseSet                           func(p *Parser, unset bool, tag bool) *Expr
 	parseStructTypes                   func(p *Parser, typeRequired bool) *Expr
 	parseSubstring                     func(p *Parser) *Expr
 	parseTable                         func(p *Parser, schema bool, joins bool, aliasTokens *TokenSet, parseBracket bool, isDbReference bool, parsePartition bool, consumePipe bool) *Expr
+	parseTableAlias                    func(p *Parser, aliasTokens *TokenSet) *Expr
 	parseTablePart                     func(p *Parser, schema bool) *Expr
 	parseTableParts                    func(p *Parser, schema bool, isDbReference bool, wildcard bool, fast bool) *Expr
 	parseTableSample                   func(p *Parser, asModifier bool) *Expr
 	parseTransaction                   func(p *Parser) *Expr
+	parseTriggerExecute                func(p *Parser) *Expr
 	parseType                          func(p *Parser, parseInterval bool, fallbackToIdentifier bool) *Expr
 	parseTypes                         func(p *Parser, checkFunc bool, schema bool, allowIdentifiers bool, withCollation bool) *Expr
 	parseUnique                        func(p *Parser) *Expr
@@ -90,8 +109,10 @@ type parserHooks struct {
 	parseWrappedIdVars                 func(p *Parser, optional bool) []*Expr
 	parseWrappedSelect                 func(p *Parser, table bool) *Expr
 	pivotColumnNames                   func(p *Parser, aggregations []*Expr) []string
+	pivotColumnValueName               func(p *Parser, field *Expr, hasPrefix bool) string
 	toPropEq                           func(p *Parser, expression *Expr, index int) *Expr
 	buildCast                          func(p *Parser, strict bool, kv ...any) *Expr
+	buildExtract                       func(p *Parser, part, value *Expr) *Expr
 }
 
 func defaultParserHooks() parserHooks {
@@ -103,26 +124,38 @@ func defaultParserHooks() parserHooks {
 		parseAlterTableRename:              (*Parser).baseParseAlterTableRename,
 		parseAlterTableSet:                 (*Parser).baseParseAlterTableSet,
 		parseAssignment:                    (*Parser).baseParseAssignment,
+		parseBatchEnd:                      (*Parser).baseParseBatchEnd,
+		parseBitwise:                       (*Parser).baseParseBitwise,
+		parseFactorOperand:                 (*Parser).baseParseFactorOperand,
+		parseIs:                            (*Parser).baseParseIs,
+		parseIsRHS:                         (*Parser).baseParseIsRHS,
+		parseStatement:                     (*Parser).baseParseStatement,
+		parseStringAgg:                     (*Parser).baseParseStringAgg,
 		parseBracket:                       (*Parser).baseParseBracket,
 		parseBracketKeyValue:               (*Parser).baseParseBracketKeyValue,
 		parseCharsetName:                   (*Parser).baseParseCharsetName,
 		parseCheckConstraint:               (*Parser).baseParseCheckConstraint,
 		parseClusterProperty:               (*Parser).baseParseClusterProperty,
 		parseColumn:                        (*Parser).baseParseColumn,
+		parseColumnConstraint:              (*Parser).baseParseColumnConstraint,
 		parseColumnDef:                     (*Parser).baseParseColumnDef,
 		parseColumnOps:                     (*Parser).baseParseColumnOps,
 		parseCommitOrRollback:              (*Parser).baseParseCommitOrRollback,
+		parseConjunction:                   (*Parser).baseParseConjunction,
 		parseConnectWithPrior:              (*Parser).baseParseConnectWithPrior,
 		parseConstraint:                    (*Parser).baseParseConstraint,
 		parseConvert:                       (*Parser).baseParseConvert,
 		parseCreate:                        (*Parser).baseParseCreate,
 		parseCte:                           (*Parser).baseParseCte,
 		parseDcolon:                        (*Parser).baseParseDcolon,
+		parseDdlOnConflict:                 (*Parser).baseParseDdlOnConflict,
+		parseDdlSelect:                     (*Parser).baseParseDdlSelect,
 		parseDefiner:                       (*Parser).baseParseDefiner,
 		parseDescribe:                      (*Parser).baseParseDescribe,
 		parseDropColumn:                    (*Parser).baseParseDropColumn,
 		parseExpression:                    (*Parser).baseParseExpression,
 		parseExtract:                       (*Parser).baseParseExtract,
+		parseFieldDef:                      (*Parser).baseParseFieldDef,
 		parseFileLocation:                  (*Parser).baseParseFileLocation,
 		parseForeignKey:                    (*Parser).baseParseForeignKey,
 		parseFunction:                      (*Parser).baseParseFunction,
@@ -142,27 +175,34 @@ func defaultParserHooks() parserHooks {
 		parseLambda:                        (*Parser).baseParseLambda,
 		parseLambdaArg:                     (*Parser).baseParseLambdaArg,
 		parseLateral:                       (*Parser).baseParseLateral,
+		parseLimit:                         (*Parser).baseParseLimit,
 		parseOnProperty:                    (*Parser).baseParseOnProperty,
 		parseParameter:                     (*Parser).baseParseParameter,
 		parsePartition:                     (*Parser).baseParsePartition,
 		parsePartitionAndOrder:             (*Parser).baseParsePartitionAndOrder,
 		parsePartitionedBy:                 (*Parser).baseParsePartitionedBy,
+		parsePivot:                         (*Parser).baseParsePivot,
 		parsePivotAggregation:              (*Parser).baseParsePivotAggregation,
 		parsePosition:                      (*Parser).baseParsePosition,
 		parsePrimary:                       (*Parser).baseParsePrimary,
 		parsePrimaryKey:                    (*Parser).baseParsePrimaryKey,
 		parsePrimaryKeyPart:                (*Parser).baseParsePrimaryKeyPart,
 		parseProjections:                   (*Parser).baseParseProjections,
+		parseProperty:                      (*Parser).baseParseProperty,
 		parsePropertyBefore:                (*Parser).baseParsePropertyBefore,
+		parseRangeOpts:                     (*Parser).baseParseRangeOpts,
+		parseRefresh:                       (*Parser).baseParseRefresh,
 		parseReturns:                       (*Parser).baseParseReturns,
 		parseSet:                           (*Parser).baseParseSet,
 		parseStructTypes:                   (*Parser).baseParseStructTypes,
 		parseSubstring:                     (*Parser).baseParseSubstring,
 		parseTable:                         (*Parser).baseParseTable,
+		parseTableAlias:                    (*Parser).baseParseTableAlias,
 		parseTablePart:                     (*Parser).baseParseTablePart,
 		parseTableParts:                    (*Parser).baseParseTableParts,
 		parseTableSample:                   (*Parser).baseParseTableSample,
 		parseTransaction:                   (*Parser).baseParseTransaction,
+		parseTriggerExecute:                (*Parser).baseParseTriggerExecute,
 		parseType:                          (*Parser).baseParseType,
 		parseTypes:                         (*Parser).baseParseTypes,
 		parseUnique:                        (*Parser).baseParseUnique,
@@ -179,8 +219,10 @@ func defaultParserHooks() parserHooks {
 		parseWrappedIdVars:                 (*Parser).baseParseWrappedIdVars,
 		parseWrappedSelect:                 (*Parser).baseParseWrappedSelect,
 		pivotColumnNames:                   (*Parser).basePivotColumnNames,
+		pivotColumnValueName:               (*Parser).basePivotColumnValueName,
 		toPropEq:                           (*Parser).baseToPropEq,
 		buildCast:                          (*Parser).baseBuildCast,
+		buildExtract:                       (*Parser).baseBuildExtract,
 	}
 }
 
@@ -214,6 +256,36 @@ func (p *Parser) parseAssignment() *Expr {
 	return p.s.h.parseAssignment(p)
 }
 
+func (p *Parser) parseBatchEnd() *Expr {
+	return p.s.h.parseBatchEnd(p)
+}
+
+func (p *Parser) parseBitwise() *Expr {
+	return p.s.h.parseBitwise(p)
+}
+
+func (p *Parser) parseFactorOperand() *Expr {
+	return p.s.h.parseFactorOperand(p)
+}
+
+func (p *Parser) parseIs(this *Expr) *Expr {
+	return p.s.h.parseIs(p, this)
+}
+
+func (p *Parser) parseIsRHS(distinct bool) *Expr {
+	return p.s.h.parseIsRHS(p, distinct)
+}
+
+func (p *Parser) parseStatement() *Expr {
+	p.enter()
+	defer p.leave()
+	return p.s.h.parseStatement(p)
+}
+
+func (p *Parser) parseStringAgg() *Expr {
+	return p.s.h.parseStringAgg(p)
+}
+
 func (p *Parser) parseBracket(this *Expr) *Expr {
 	return p.s.h.parseBracket(p, this)
 }
@@ -230,12 +302,20 @@ func (p *Parser) parseCheckConstraint() *Expr {
 	return p.s.h.parseCheckConstraint(p)
 }
 
+func (p *Parser) parseDdlOnConflict() *Expr {
+	return p.s.h.parseDdlOnConflict(p)
+}
+
 func (p *Parser) parseClusterProperty() *Expr {
 	return p.s.h.parseClusterProperty(p)
 }
 
 func (p *Parser) parseColumn() *Expr {
 	return p.s.h.parseColumn(p)
+}
+
+func (p *Parser) parseColumnConstraint() *Expr {
+	return p.s.h.parseColumnConstraint(p)
 }
 
 func (p *Parser) parseColumnDef(this *Expr, computedColumn bool) *Expr {
@@ -248,6 +328,10 @@ func (p *Parser) parseColumnOps(this *Expr) *Expr {
 
 func (p *Parser) parseCommitOrRollback() *Expr {
 	return p.s.h.parseCommitOrRollback(p)
+}
+
+func (p *Parser) parseConjunction() *Expr {
+	return p.s.h.parseConjunction(p)
 }
 
 func (p *Parser) parseConnectWithPrior() *Expr {
@@ -274,6 +358,10 @@ func (p *Parser) parseDcolon() *Expr {
 	return p.s.h.parseDcolon(p)
 }
 
+func (p *Parser) parseDdlSelect() *Expr {
+	return p.s.h.parseDdlSelect(p)
+}
+
 func (p *Parser) parseDefiner() *Expr {
 	return p.s.h.parseDefiner(p)
 }
@@ -294,6 +382,10 @@ func (p *Parser) parseExpression() *Expr {
 
 func (p *Parser) parseExtract() *Expr {
 	return p.s.h.parseExtract(p)
+}
+
+func (p *Parser) parseFieldDef() *Expr {
+	return p.s.h.parseFieldDef(p)
 }
 
 func (p *Parser) parseFileLocation() *Expr {
@@ -372,6 +464,10 @@ func (p *Parser) parseLateral() *Expr {
 	return p.s.h.parseLateral(p)
 }
 
+func (p *Parser) parseLimit(this *Expr, top bool, skipLimitToken bool) *Expr {
+	return p.s.h.parseLimit(p, this, top, skipLimitToken)
+}
+
 func (p *Parser) parseOnProperty() *Expr {
 	return p.s.h.parseOnProperty(p)
 }
@@ -390,6 +486,10 @@ func (p *Parser) parsePartitionAndOrder() ([]*Expr, *Expr) {
 
 func (p *Parser) parsePartitionedBy() *Expr {
 	return p.s.h.parsePartitionedBy(p)
+}
+
+func (p *Parser) parsePivot() *Expr {
+	return p.s.h.parsePivot(p)
 }
 
 func (p *Parser) parsePivotAggregation() *Expr {
@@ -418,8 +518,20 @@ func (p *Parser) parseProjections() ([]*Expr, []*Expr) {
 	return p.s.h.parseProjections(p)
 }
 
+func (p *Parser) parseProperty() any {
+	return p.s.h.parseProperty(p)
+}
+
 func (p *Parser) parsePropertyBefore() any {
 	return p.s.h.parsePropertyBefore(p)
+}
+
+func (p *Parser) parseRangeOpts(this *Expr, parseIs bool) *Expr {
+	return p.s.h.parseRangeOpts(p, this, parseIs)
+}
+
+func (p *Parser) parseRefresh() *Expr {
+	return p.s.h.parseRefresh(p)
 }
 
 func (p *Parser) parseReturns() *Expr {
@@ -444,6 +556,10 @@ func (p *Parser) parseTable(schema bool, joins bool, aliasTokens *TokenSet, pars
 	return p.s.h.parseTable(p, schema, joins, aliasTokens, parseBracket, isDbReference, parsePartition, consumePipe)
 }
 
+func (p *Parser) parseTableAlias(aliasTokens *TokenSet) *Expr {
+	return p.s.h.parseTableAlias(p, aliasTokens)
+}
+
 func (p *Parser) parseTablePart(schema bool) *Expr {
 	return p.s.h.parseTablePart(p, schema)
 }
@@ -458,6 +574,10 @@ func (p *Parser) parseTableSample(asModifier bool) *Expr {
 
 func (p *Parser) parseTransaction() *Expr {
 	return p.s.h.parseTransaction(p)
+}
+
+func (p *Parser) parseTriggerExecute() *Expr {
+	return p.s.h.parseTriggerExecute(p)
 }
 
 func (p *Parser) parseType(parseInterval bool, fallbackToIdentifier bool) *Expr {
@@ -525,6 +645,9 @@ func (p *Parser) parseWrappedSelect(table bool) *Expr {
 func (p *Parser) pivotColumnNames(aggregations []*Expr) []string {
 	return p.s.h.pivotColumnNames(p, aggregations)
 }
+func (p *Parser) pivotColumnValueName(field *Expr, hasPrefix bool) string {
+	return p.s.h.pivotColumnValueName(p, field, hasPrefix)
+}
 
 func (p *Parser) toPropEq(expression *Expr, index int) *Expr {
 	return p.s.h.toPropEq(p, expression, index)
@@ -532,4 +655,8 @@ func (p *Parser) toPropEq(expression *Expr, index int) *Expr {
 
 func (p *Parser) buildCast(strict bool, kv ...any) *Expr {
 	return p.s.h.buildCast(p, strict, kv...)
+}
+
+func (p *Parser) buildExtract(part, value *Expr) *Expr {
+	return p.s.h.buildExtract(p, part, value)
 }

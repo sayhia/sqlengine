@@ -72,7 +72,18 @@ func customizeDoris(d *Dialect) {
 
 	// FUNCTIONS
 	P.FUNCTIONS["ADDDATE"] = buildDateDeltaWithInterval(KDateAdd, "DAY")
-	P.FUNCTIONS["COLLECT_SET"] = fromArgList(KArrayUniqueAgg)
+	// In Doris, ARRAY((SELECT ...)) takes the scalar result as one element.
+	P.FUNCTIONS["ARRAY"] = func(args []*Expr, d *Dialect) *Expr {
+		return New(KArray, "expressions", args, "value_constructor", len(args) == 1 && seqGet(args, 0).IsA(KSubquery))
+	}
+	P.FUNCTIONS["ARRAY_FILTER"] = buildArrayLambdaFunc(KArrayFilter, "ARRAY_FILTER", true)
+	// ArrayUniqueAgg has no equivalent for Doris's max_size argument.
+	P.FUNCTIONS["COLLECT_SET"] = func(args []*Expr, d *Dialect) *Expr {
+		if len(args) == 2 {
+			return New(KAnonymousAggFunc, "this", "COLLECT_SET", "expressions", args)
+		}
+		return FromArgList(KArrayUniqueAgg, args)
+	}
 	P.FUNCTIONS["DATE_ADD"] = buildDateDeltaWithInterval(KDateAdd, "DAY")
 	P.FUNCTIONS["DATE_SUB"] = buildDateDeltaWithInterval(KDateSub, "DAY")
 	P.FUNCTIONS["DATE_TRUNC"] = dorisBuildDateTrunc
@@ -103,7 +114,56 @@ func customizeDoris(d *Dialect) {
 		return anyExpr(dorisParseRefreshProperty(p))
 	})
 
+	P.h.parseRangeOpts = dorisParseRangeOpts
+
 	customizeDorisGenerator(d)
+}
+
+var dorisMatchOperators = newStrSet(
+	"MATCH", "MATCH_ALL", "MATCH_ANY", "MATCH_PHRASE",
+	"MATCH_PHRASE_EDGE", "MATCH_PHRASE_PREFIX", "MATCH_REGEXP",
+)
+
+// dorisParseRangeOpts mirrors DorisParser._parse_range.
+func dorisParseRangeOpts(p *Parser, this *Expr, parseIs bool) *Expr {
+	if this == nil {
+		this = p.parseBitwise()
+	}
+	index := p.index
+	negate := p.match(TK_NOT)
+
+	if p.curr.ok() && p.curr.Type == TK_VAR && p.matchTextSet(dorisMatchOperators) {
+		var kind any
+		if _, after, found := strings.Cut(upperText(p.prev), "_"); found && after != "" {
+			kind = after
+		}
+		expression := p.parseBitwise()
+		if expression == nil {
+			// Preserve implicit aliases named after MATCH operators.
+			p.retreat(index)
+			return mysqlParseRangeOpts(p, this, parseIs)
+		}
+
+		var analyzer *Expr
+		if p.matchTextSeq("USING", "ANALYZER") {
+			analyzer = p.parseString()
+			if analyzer == nil {
+				analyzer = p.parseIdVar(false, nil)
+			}
+			if analyzer == nil {
+				p.raiseError("Expected an analyzer name after USING ANALYZER", nil)
+			}
+		}
+
+		this = p.expression(New(KMatch, "this", this, "expression", expression, "kind", kind, "analyzer", analyzer))
+		if negate {
+			this = p.expression(New(KNot, "this", this))
+		}
+	} else if negate {
+		p.retreat(index)
+	}
+
+	return mysqlParseRangeOpts(p, this, parseIs)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -231,11 +291,16 @@ func customizeDorisGenerator(d *Dialect) {
 	T[KArgMax] = renameFunc("MAX_BY")
 	T[KArgMin] = renameFunc("MIN_BY")
 	T[KArrayAgg] = renameFunc("COLLECT_LIST")
+	T[KArrayFilter] = func(g *Generator, e *Expr) string {
+		return g.fn("ARRAY_FILTER", e.Arg("expression"), e.Arg("this"))
+	}
 	T[KArrayToString] = renameFunc("ARRAY_JOIN")
 	T[KArrayUniqueAgg] = renameFunc("COLLECT_SET")
 	T[KCurrentDate] = func(g *Generator, e *Expr) string { return g.fn("CURRENT_DATE") }
 	T[KCurrentTimestamp] = func(g *Generator, e *Expr) string { return g.fn("NOW") }
-	T[KDateTrunc] = func(g *Generator, e *Expr) string { return g.fn("DATE_TRUNC", e.Arg("this"), unitToStr(e, "DAY")) }
+	T[KDateTrunc] = func(g *Generator, e *Expr) string {
+		return g.fn("DATE_TRUNC", e.Arg("this"), weekstartUnitToStr(g, e, "DAY", false))
+	}
 	T[KEuclideanDistance] = renameFunc("L2_DISTANCE")
 	T[KGroupConcat] = func(g *Generator, e *Expr) string {
 		sep := e.ArgE("separator")
@@ -262,18 +327,45 @@ func customizeDorisGenerator(d *Dialect) {
 	T[KTsOrDsToDate] = func(g *Generator, e *Expr) string { return g.fn("TO_DATE", e.Arg("this")) }
 	T[KTimeToUnix] = renameFunc("UNIX_TIMESTAMP")
 	T[KTimestampTrunc] = func(g *Generator, e *Expr) string {
-		return g.fn("DATE_TRUNC", e.Arg("this"), unitToStr(e, "DAY"))
+		return g.fn("DATE_TRUNC", e.Arg("this"), weekstartUnitToStr(g, e, "DAY", false))
 	}
 	T[KUnixToStr] = func(g *Generator, e *Expr) string {
 		return g.fn("FROM_UNIXTIME", e.Arg("this"), timeFormat("doris")(g, e))
 	}
 	T[KUnixToTime] = renameFunc("FROM_UNIXTIME")
 
+	G.methods[KMatch] = dorisMatchSQL
+	G.methods[KArray] = dorisArraySQL
 	G.h.uniquekeypropertySQL = dorisUniquekeypropertySQL
 	G.h.partitionrangeSQL = dorisPartitionrangeSQL
 	G.h.partitionbyrangepropertydynamicSQL = dorisPartitionbyrangepropertydynamicSQL
 	G.h.tableSQL = dorisTableSQL
 	G.methods[KPartitionedByProperty] = dorisPartitionedbypropertySQL
+}
+
+// dorisMatchSQL mirrors DorisGenerator.match_sql.
+func dorisMatchSQL(g *Generator, e *Expr) string {
+	kind := e.Text("kind")
+	op := "MATCH"
+	if kind != "" {
+		op = "MATCH_" + kind
+	}
+	sql := g.binary(e, op)
+	analyzer := g.sqlKey(e, "analyzer")
+	if analyzer != "" {
+		return sql + " USING ANALYZER " + analyzer
+	}
+	return sql
+}
+
+// dorisArraySQL mirrors DorisGenerator.array_sql.
+func dorisArraySQL(g *Generator, e *Expr) string {
+	args := e.Expressions()
+	hasSingleQueryArg := len(args) == 1 && args[0].IsA(KQuery, KValues)
+	if hasSingleQueryArg && !e.ArgB("value_constructor") {
+		g.unsupported("Doris does not support ARRAY constructors from a query")
+	}
+	return g.fn("ARRAY", dhExprsToAny(args)...)
 }
 
 // dorisUniquekeypropertySQL mirrors DorisGenerator.uniquekeyproperty_sql.

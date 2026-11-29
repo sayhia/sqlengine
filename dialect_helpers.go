@@ -13,15 +13,24 @@ package sqlengine
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // STRICT_TIME_FORMATS mirrors dialect.STRICT_TIME_FORMATS (ordered).
-// "Strict" dialects (e.g. modern Hive, Spark 3+) map their zero-padded MM/dd to these in TIME_MAPPING so they
-// roundtrip, since a lax %m/%d renders non-padded there for parse expressions (see HiveGenerator.format_time).
-var STRICT_TIME_FORMATS = [][2]string{{"%mstrict", "%m"}, {"%dstrict", "%d"}}
+// "Strict" dialects (e.g. modern Hive, Spark 3+) map their zero-padded MM/dd/HH/hh/mm/ss to these in
+// TIME_MAPPING so they roundtrip, since a lax %m/%d renders non-padded there for parse expressions
+// (see HiveGenerator.format_time).
+var STRICT_TIME_FORMATS = [][2]string{
+	{"%mstrict", "%m"},
+	{"%dstrict", "%d"},
+	{"%Hstrict", "%H"},
+	{"%Istrict", "%I"},
+	{"%Mstrict", "%M"},
+	{"%Sstrict", "%S"},
+}
 
 // withStrictTimeInverse mirrors dialect._with_strict_time_inverse (mutates and returns the mapping).
 func withStrictTimeInverse(inverseMapping map[string]string) map[string]string {
@@ -148,15 +157,56 @@ func ifSQL(name string /*="IF"*/, falseValue any /*=None*/) GenFunc {
 	}
 }
 
-// arrowJSONExtractSQL mirrors dialect.arrow_json_extract_sql.
+// modFuncSQL mirrors dialect.mod_func_sql.
+func modFuncSQL(g *Generator, e *Expr) string {
+	g.nullifZeroDivisor(e)
+	return g.fn("MOD", e.This(), e.Expression())
+}
+
+// arraySliceToSliceSQL mirrors dialect.array_slice_to_slice_sql.
+func arraySliceToSliceSQL(g *Generator, e *Expr) string {
+	start := e.ArgE("start")
+	end := e.ArgE("end")
+
+	isLen := e.Arg("is_length")
+	if b, ok := isLen.(bool); ok && !b && e.ArgE("step") == nil &&
+		start != nil && start.IsInt() && end != nil && end.IsInt() {
+		sv, ok1 := start.toPyNumber()
+		ev, ok2 := end.toPyNumber()
+		if ok1 && ok2 {
+			si, _ := sv.Int64()
+			ei, _ := ev.Int64()
+			const maxI32 = 2147483647
+			if si >= 0 && si <= maxI32 && ei >= 0 && ei <= maxI32 {
+				startVal := max(si, 1)
+				lenVal := max(ei-startVal+1, 0)
+				return g.fn("SLICE", e.This(), LiteralNumber(strconv.FormatInt(startVal, 10)), LiteralNumber(strconv.FormatInt(lenVal, 10)))
+			}
+		}
+	}
+	return renameFunc("SLICE")(g, e)
+}
+
+// arrowJSONExtractSQL mirrors dialect.arrow_json_extract_sql(op=None).
 func arrowJSONExtractSQL(g *Generator, e *Expr) string {
+	return arrowJSONExtractSQLOp(g, e, "")
+}
+
+// arrowJSONExtractSQLOp mirrors dialect.arrow_json_extract_sql with explicit operator.
+func arrowJSONExtractSQLOp(g *Generator, e *Expr, op string) string {
 	this := e.This()
 	if g.s.JSON_TYPE_REQUIRED_FOR_EXTRACTION && this.IsA(KLiteral) && this.IsString() {
 		this.Replace(CastExpr(this, DT_JSON, true, nil))
 	}
-	op := "->>"
-	if e.IsA(KJSONExtract) {
-		op = "->"
+	if e.Expression().IsA(KBinary, KPredicate, KNot, KConcat) {
+		e.Set("expression", ParenExpr(e.Expression(), false))
+	}
+	if op == "" {
+		if e.IsA(KJSONExtract) {
+			op = "->"
+		} else {
+			op = "->>"
+		}
 	}
 	return g.binary(e, op)
 }
@@ -168,8 +218,9 @@ func inlineArraySQL(g *Generator, e *Expr) string {
 
 // inlineArrayUnlessQuery mirrors dialect.inline_array_unless_query.
 func inlineArrayUnlessQuery(g *Generator, e *Expr) string {
-	elem := seqGet(e.Expressions(), 0)
-	if elem != nil && elem.Find(KQuery) != nil {
+	exprs := e.Expressions()
+	elem := seqGet(exprs, 0)
+	if len(exprs) == 1 && elem.IsA(KQuery) && !e.ArgB("value_constructor") {
 		return g.fn("ARRAY", elem)
 	}
 	return inlineArraySQL(g, e)
@@ -217,6 +268,7 @@ func noPivotSQL(g *Generator, e *Expr) string {
 
 // noTrycastSQL mirrors dialect.no_trycast_sql.
 func noTrycastSQL(g *Generator, e *Expr) string {
+	g.unsupported("TRY_CAST is unsupported. CAST may not return NULL on conversion failure.")
 	return g.castSQL(e, "")
 }
 
@@ -230,6 +282,69 @@ func noCommentColumnConstraintSQL(g *Generator, e *Expr) string {
 func noMapFromEntriesSQL(g *Generator, e *Expr) string {
 	g.unsupported("MAP_FROM_ENTRIES unsupported")
 	return ""
+}
+
+// noFilterSQL mirrors dialect.no_filter_sql.
+func noFilterSQL(g *Generator, e *Expr) string {
+	agg := e.This()
+	if agg.IsA(KIgnoreNulls) {
+		agg = agg.This()
+	}
+
+	var aggArg *Expr
+	if agg.IsA(KAnonymous) {
+		aggArg = seqGet(agg.Expressions(), 0)
+	} else {
+		aggArg = agg.This()
+	}
+	cond := e.Expression().This()
+
+	if agg.IsA(KWithinGroup) {
+		if aggArg.IsA(KMode, KPercentileCont, KPercentileDisc) {
+			for _, ordered := range agg.Expression().Expressions() {
+				key := ordered.This()
+				key.Replace(New(KIf, "this", cond.Copy(), "true", key.Copy(), "false", Null()))
+			}
+			return g.sql(e.This())
+		}
+		if aggArg.IsA(KArrayAgg, KGroupConcat) {
+			aggArg = aggArg.This()
+		} else {
+			g.unsupported("Unable to rewrite FILTER into the aggregate's arguments")
+			return g.sql(e.This())
+		}
+	}
+
+	if agg.IsA(KCountIf) && !aggArg.IsA(KDistinct) {
+		return g.sql(New(KCountIf, "this", AndExpr(cond, aggArg)))
+	}
+	if agg.IsA(KCount) && (aggArg == nil || aggArg.IsStar()) {
+		return g.sql(New(KCountIf, "this", cond))
+	}
+
+	if aggArg.IsA(KOrder) {
+		aggArg = aggArg.This()
+	}
+
+	var targets []*Expr
+	if aggArg.IsA(KDistinct) {
+		targets = aggArg.Expressions()
+	} else if aggArg != nil {
+		targets = []*Expr{aggArg}
+	}
+
+	for _, target := range targets {
+		target.Replace(New(KIf, "this", cond.Copy(), "true", target.Copy(), "false", Null()))
+	}
+
+	if agg.IsA(KArrayAgg) && g.d.S.ARRAY_AGG_INCLUDES_NULLS == TriTrue {
+		agg.Set("nulls_excluded", nil)
+		if agg == e.This() {
+			return g.sql(New(KIgnoreNulls, "this", agg))
+		}
+	}
+
+	return g.sql(e.This())
 }
 
 // propertySQL mirrors dialect.property_sql.
@@ -353,7 +468,15 @@ func generateSeriesSQL(funcName string, exclusiveFuncName string /*=None*/) GenF
 			if exclusiveFuncName != "" {
 				return g.fn(exclusiveFuncName, start, end, step)
 			}
-			adjustedEnd := New(KSub, "this", end, "expression", LiteralInt(1))
+			var adjustedEnd *Expr
+			if stepExpr := e.ArgE("step"); stepExpr != nil && stepExpr.IsInt() {
+				if v, ok := stepExpr.toPyNumber(); ok && v.Sign() < 0 {
+					adjustedEnd = New(KAdd, "this", end, "expression", LiteralInt(1))
+				}
+			}
+			if adjustedEnd == nil {
+				adjustedEnd = New(KSub, "this", end, "expression", LiteralInt(1))
+			}
 			return g.fn(funcName, start, adjustedEnd, step)
 		}
 
@@ -596,12 +719,24 @@ func buildDateDelta(
 	}
 }
 
+// buildArrayLambdaFunc mirrors dialect.build_array_lambda_func.
+func buildArrayLambdaFunc(kind Kind, name string, supportsMask bool) FuncBuilder {
+	return func(args []*Expr, _ *Dialect) *Expr {
+		predicate := seqGet(args, 0)
+		isMask := supportsMask && !predicate.IsA(KLambda)
+		if isMask || len(args) > 2 {
+			return New(KAnonymous, "this", name, "expressions", args)
+		}
+		return New(kind, "this", seqGet(args, 1), "expression", predicate)
+	}
+}
+
 // buildDateDeltaWithInterval mirrors dialect.build_date_delta_with_interval(expression_class, default_unit=None).
-// defaultUnit "" means None. Returns nil (None) when fewer than 2 args are given.
+// defaultUnit "" means None.
 func buildDateDeltaWithInterval(kind Kind, defaultUnit string /*=None*/) FuncBuilder {
 	return func(args []*Expr, d *Dialect) *Expr {
 		if len(args) < 2 {
-			return nil
+			return New(kind, "this", seqGet(args, 0))
 		}
 
 		interval := args[1]
@@ -640,7 +775,7 @@ func dateAddIntervalSQL(dataType string, kind string) GenFunc {
 // timestamptruncSQL mirrors dialect.timestamptrunc_sql(func="DATE_TRUNC", zone=False).
 func timestamptruncSQL(fn string /*="DATE_TRUNC"*/, zone bool /*=False*/) GenFunc {
 	return func(g *Generator, e *Expr) string {
-		args := []any{unitToStr(e, "DAY"), e.This()}
+		args := []any{weekstartUnitToStr(g, e, "DAY", false), e.This()}
 		if zone {
 			args = append(args, e.Arg("zone"))
 		}
@@ -729,6 +864,11 @@ func timestrtotimeSQL(g *Generator, e *Expr, includePrecision bool /*=False*/) s
 	return g.sql(CastExpr(e.This(), datatype, true, g.d))
 }
 
+// buildDayofweekZeroBased mirrors dialect.build_dayofweek_zero_based.
+func buildDayofweekZeroBased(args []*Expr, _ *Dialect) *Expr {
+	return New(KDayOfWeek, "this", seqGet(args, 0), "zero_based", true)
+}
+
 // datestrtodateSQL mirrors dialect.datestrtodate_sql.
 func datestrtodateSQL(g *Generator, e *Expr) string {
 	return g.sql(CastExpr(e.This(), DT_DATE, true, nil))
@@ -815,7 +955,7 @@ func trimSQL(g *Generator, e *Expr, defaultTrimType string /*=""*/) string {
 
 // concatToDpipeSQL mirrors dialect.concat_to_dpipe_sql.
 func concatToDpipeSQL(g *Generator, e *Expr) string {
-	exprs := e.Expressions()
+	exprs := g.convertConcatArgs(e)
 	// reduce() without an initializer raises on an empty sequence
 	acc := exprs[0]
 	for _, y := range exprs[1:] {
@@ -852,11 +992,11 @@ func regexpExtractSQL(g *Generator, e *Expr) string {
 // regexpReplaceSQL mirrors dialect.regexp_replace_sql.
 func regexpReplaceSQL(g *Generator, e *Expr) string {
 	dhUnsupportedArgs(g, e, "position", "occurrence", "modifiers")
-	if !e.HasArgKey("replacement") {
-		// expression.args["replacement"] raises KeyError
-		panic(&ValueError{Msg: "'replacement'"})
+	replacement := e.Arg("replacement")
+	if replacement == nil {
+		replacement = LiteralString("")
 	}
-	return g.fn("REGEXP_REPLACE", e.Arg("this"), e.Arg("expression"), e.Arg("replacement"))
+	return g.fn("REGEXP_REPLACE", e.Arg("this"), e.Arg("expression"), replacement)
 }
 
 // pivotColumnNames mirrors dialect.pivot_column_names(aggregations, dialect). d nil means None.
@@ -900,7 +1040,7 @@ func binaryFromFunction(kind Kind) FuncBuilder {
 // buildTimestampTrunc mirrors dialect.build_timestamp_trunc.
 // Used to represent DATE_TRUNC in Doris, Postgres and Starrocks dialects.
 func buildTimestampTrunc(args []*Expr, d *Dialect) *Expr {
-	return New(KTimestampTrunc, "this", seqGet(args, 1), "unit", seqGet(args, 0))
+	return New(KTimestampTrunc, "this", seqGet(args, 1), "unit", seqGet(args, 0), "zone", seqGet(args, 2))
 }
 
 // buildTrunc mirrors dialect.build_trunc(args, dialect, date_trunc_unabbreviate=True,
@@ -949,6 +1089,86 @@ func buildTrunc(
 	return New(KAnonymous, "this", "TRUNC", "expressions", args)
 }
 
+// TRUNC_FORMAT_TO_UNIT mirrors dialect.TRUNC_FORMAT_TO_UNIT.
+var TRUNC_FORMAT_TO_UNIT = map[string]string{
+	"CC": "CENTURY", "SCC": "CENTURY",
+	"SYYYY": "YEAR", "SYYY": "YEAR", "YYYY": "YEAR", "YEAR": "YEAR",
+	"SYEAR": "YEAR", "YYY": "YEAR", "YY": "YEAR", "Y": "YEAR",
+	"IYYY": "ISOYEAR", "IYY": "ISOYEAR", "IY": "ISOYEAR", "I": "ISOYEAR",
+	"Q":     "QUARTER",
+	"MONTH": "MONTH", "MON": "MONTH", "MM": "MONTH", "RM": "MONTH",
+	"DAY": "WEEK", "DY": "WEEK", "D": "WEEK",
+	"IW":  "ISOWEEK",
+	"W":   "WEEK_OF_MONTH",
+	"WW":  "WEEK_OF_YEAR",
+	"DDD": "DAY", "DD": "DAY", "J": "DAY",
+	"HH": "HOUR", "HH12": "HOUR", "HH24": "HOUR",
+	"MI": "MINUTE",
+	"SS": "SECOND",
+}
+
+// buildFormattedTrunc mirrors dialect.build_formatted_trunc.
+func buildFormattedTrunc(args []*Expr, d *Dialect) *Expr {
+	trunc := buildTrunc(args, d, false, "DD", true, false)
+	if trunc.IsA(KDateTrunc) && trunc.ArgE("unit").IsString() {
+		unit := TRUNC_FORMAT_TO_UNIT[pyUpper(trunc.ArgE("unit").Name())]
+		if unit == "ISOWEEK" || (unit == "WEEK" && d.S.WEEK_OFFSET != 0) {
+			start := 1
+			if unit != "ISOWEEK" {
+				start = weekOffsetToDow(d.S.WEEK_OFFSET)
+			}
+			days := []string{"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"}
+			day := days[(start-1)%7]
+			trunc.Set("unit", New(KWeekStart, "this", VarExpr(day)))
+		} else if unit != "" {
+			trunc.Set("unit", LiteralString(unit))
+		}
+	}
+	return trunc
+}
+
+// UNIT_TO_TRUNC_FORMAT mirrors dialect.UNIT_TO_TRUNC_FORMAT.
+var UNIT_TO_TRUNC_FORMAT = map[string]string{
+	"CENTURY":       "CC",
+	"YEAR":          "YEAR",
+	"YY":            "YEAR",
+	"YYYY":          "YEAR",
+	"ISOYEAR":       "IYYY",
+	"QUARTER":       "Q",
+	"MONTH":         "MONTH",
+	"MM":            "MONTH",
+	"MON":           "MONTH",
+	"WEEK":          "IW",
+	"WEEK_OF_MONTH": "W",
+	"WEEK_OF_YEAR":  "WW",
+	"ISOWEEK":       "IW",
+	"DAY":           "DD",
+	"HOUR":          "HH",
+	"MINUTE":        "MI",
+}
+
+// dateTruncToTruncSQL mirrors dialect.date_trunc_to_trunc_sql.
+func dateTruncToTruncSQL(g *Generator, e *Expr) string {
+	dhUnsupportedArgs(g, e, "zone", "century_from_zero")
+	unit := e.ArgE("unit")
+	if unit.IsA(KWeekStart) {
+		if pyUpper(unit.Name()) == "MONDAY" {
+			unit = LiteralString("IW")
+		} else {
+			g.weekstartName(unit)
+			unit = LiteralString("DAY")
+		}
+	} else if unit.IsA(KLiteral, KVar) {
+		unitName := pyUpper(unit.Name())
+		if mapped, ok := UNIT_TO_TRUNC_FORMAT[unitName]; ok {
+			unit = LiteralString(mapped)
+		} else {
+			g.unsupported("Unexpected interval unit: " + unitName)
+		}
+	}
+	return g.fn("TRUNC", e.This(), unit)
+}
+
 // anyValueToMaxSQL mirrors dialect.any_value_to_max_sql.
 func anyValueToMaxSQL(g *Generator, e *Expr) string {
 	return g.fn("MAX", e.Arg("this"))
@@ -968,7 +1188,11 @@ func isParseJSON(e *Expr) bool {
 
 // isnullToIsNull mirrors dialect.isnull_to_is_null.
 func isnullToIsNull(args []*Expr, d *Dialect) *Expr {
-	return New(KParen, "this", New(KIs, "this", seqGet(args, 0), "expression", Null()))
+	this := seqGet(args, 0)
+	if this.IsA(KPredicate, KConnector, KNot) {
+		this = New(KParen, "this", this)
+	}
+	return New(KParen, "this", New(KIs, "this", this, "expression", Null()))
 }
 
 // generatedasidentitycolumnconstraintSQL mirrors dialect.generatedasidentitycolumnconstraint_sql.
@@ -1017,6 +1241,25 @@ func tsOrDsAddCast(e *Expr) *Expr {
 	return e
 }
 
+// removeTsOrDsToDate mirrors dialect.remove_ts_or_ds_to_date.
+func removeTsOrDsToDate(toSQL GenFunc, argKeys ...string) GenFunc {
+	if len(argKeys) == 0 {
+		argKeys = []string{"this"}
+	}
+	return func(g *Generator, e *Expr) string {
+		for _, k := range argKeys {
+			arg := e.ArgE(k)
+			if arg.IsA(KTsOrDsToDate, KTsOrDsToTimestamp) && arg.Arg("format") == nil {
+				e.Set(k, arg.This())
+			}
+		}
+		if toSQL != nil {
+			return toSQL(g, e)
+		}
+		return g.functionFallbackSQL(e)
+	}
+}
+
 // dateDeltaSQL mirrors dialect.date_delta_sql(name, cast=False).
 func dateDeltaSQL(name string, cast bool /*=False*/) GenFunc {
 	return func(g *Generator, e *Expr) string {
@@ -1028,15 +1271,21 @@ func dateDeltaSQL(name string, cast bool /*=False*/) GenFunc {
 	}
 }
 
+// dateDeltaToBinarySQL mirrors dialect.date_delta_to_binary_sql.
+func dateDeltaToBinarySQL(g *Generator, e *Expr, binary *Expr) string {
+	parent := e.Parent()
+	if parent.IsA(KBinary, KUnary, KAtTimeZone) &&
+		!(parent.IsA(KParen) || (parent.IsA(KAdd, KSub) && parent.This() == e)) {
+		return g.sql(ParenExpr(binary, false))
+	}
+	return g.sql(binary)
+}
+
 // dateDeltaToBinaryIntervalOp mirrors dialect.date_delta_to_binary_interval_op(cast=True).
 func dateDeltaToBinaryIntervalOp(cast bool /*=True*/) GenFunc {
 	return func(g *Generator, e *Expr) string {
 		this := e.This()
 		unit := unitToVar(e, "DAY")
-		op := "-"
-		if e.IsA(KDateAdd, KTimeAdd, KDatetimeAdd, KTsOrDsAdd, KTimestampAdd) {
-			op = "+"
-		}
 
 		var toType any
 		if cast {
@@ -1044,7 +1293,7 @@ func dateDeltaToBinaryIntervalOp(cast bool /*=True*/) GenFunc {
 				toType = dhTsOrDsReturnType(e)
 			} else if this.IsString() {
 				// Cast string literals (i.e function parameters) to the appropriate type for +/- interval to work
-				if e.IsA(KDatetimeAdd, KDatetimeSub) {
+				if e.IsA(KDatetimeAdd, KDatetimeSub, KTimestampAdd, KTimestampSub) {
 					toType = DT_DATETIME
 				} else {
 					toType = DT_DATE
@@ -1062,7 +1311,11 @@ func dateDeltaToBinaryIntervalOp(cast bool /*=True*/) GenFunc {
 			interval = New(KInterval, "this", expr, "unit", unit)
 		}
 
-		return g.sql(this) + " " + op + " " + g.sql(interval)
+		op := KSub
+		if e.IsA(KDateAdd, KTimeAdd, KDatetimeAdd, KTsOrDsAdd, KTimestampAdd) {
+			op = KAdd
+		}
+		return dateDeltaToBinarySQL(g, e, exprBinop(op, this, interval))
 	}
 }
 
@@ -1076,6 +1329,10 @@ func unitToStr(e *Expr, def string /*="DAY"*/) *Expr {
 		return nil
 	}
 
+	if unit.IsA(KWeekStart) {
+		return LiteralString("WEEK")
+	}
+
 	if unit.IsA(KPlaceholder) || (!unit.Is(KVar) && !unit.Is(KLiteral)) {
 		return unit
 	}
@@ -1083,11 +1340,30 @@ func unitToStr(e *Expr, def string /*="DAY"*/) *Expr {
 	return LiteralString(unit.Name())
 }
 
+// weekstartUnitToStr mirrors dialect.weekstart_unit_to_str.
+func weekstartUnitToStr(g *Generator, e *Expr, def string /*="DAY"*/, centuryFromZero bool) *Expr {
+	unit := e.ArgE("unit")
+	if unit.IsA(KWeekStart) {
+		return LiteralString(g.weekstartName(unit))
+	}
+	if unit.IsA(KLiteral) {
+		u := pyUpper(unit.Name())
+		if u == "WEEK_OF_MONTH" || u == "WEEK_OF_YEAR" {
+			g.unsupported("Unexpected interval unit: " + unit.Name())
+		}
+	}
+	if unit.IsA(KLiteral, KVar) && pyUpper(mapDatePart(unit, nil).Name()) == "CENTURY" &&
+		e.ArgB("century_from_zero") != centuryFromZero {
+		g.unsupported("Cannot preserve century boundaries starting at different years")
+	}
+	return unitToStr(e, def)
+}
+
 // unitToVar mirrors dialect.unit_to_var(expression, default="DAY"). def "" means None.
 func unitToVar(e *Expr, def string /*="DAY"*/) *Expr {
 	unit := e.ArgE("unit")
 
-	if unit.IsA(KVar, KPlaceholder, KWeekStart, KColumn) {
+	if unit != nil && !unit.IsA(KLiteral) {
 		return unit
 	}
 
@@ -1114,6 +1390,15 @@ var WEEK_START_DAY_TO_DOW = map[string]int{
 	"SUNDAY":    7,
 }
 
+// weekOffsetToDow mirrors dialect.week_offset_to_dow.
+func weekOffsetToDow(offset int) int {
+	mod := offset % 7
+	if mod < 0 {
+		mod += 7
+	}
+	return mod + 1
+}
+
 // weekUnitToDow mirrors dialect.week_unit_to_dow. ok=false means None.
 //
 // Compute the week start day for a week-ish diff unit, e.g BigQuery's WEEK(<day>) or ISOWEEK unit parts.
@@ -1135,12 +1420,20 @@ func weekUnitToDow(unit *Expr) (int, bool) {
 
 // mapDatePart mirrors dialect.map_date_part(part, dialect=Dialect). d nil means the base Dialect.
 func mapDatePart(part *Expr, d *Dialect) *Expr {
+	return mapDatePartWith(part, d, nil)
+}
+
+// mapDatePartWith mirrors dialect.map_date_part(part, dialect=Dialect, mapping=mapping).
+func mapDatePartWith(part *Expr, d *Dialect, mapping map[string]string) *Expr {
 	mapped := ""
 	if part != nil && !(part.IsA(KColumn) && len(part.Parts()) != 1) {
-		if d == nil {
-			d = MustDialect("")
+		if mapping == nil {
+			if d == nil {
+				d = MustDialect("")
+			}
+			mapping = d.S.DATE_PART_MAPPING
 		}
-		mapped = d.S.DATE_PART_MAPPING[pyUpper(part.Name())]
+		mapped = mapping[pyUpper(part.Name())]
 	}
 	if mapped != "" {
 		if part.IsString() {
@@ -1203,7 +1496,7 @@ func mergeWithoutTargetSQL(g *Generator, e *Expr) string {
 		then := when.ArgE("then")
 		if then != nil {
 			if then.IsA(KUpdate) {
-				for equals := range then.FindAll(KEQ) {
+				for equals := range FindAllInScope(then, KEQ) {
 					equalLHS := equals.This()
 					if equalLHS.IsA(KColumn) && in(normalize(equalLHS.ArgE("table"))) {
 						equalLHS.Replace(ColumnExpr(equalLHS.This(), nil, nil, nil, nil, nil, true))
@@ -1243,7 +1536,11 @@ func buildJSONExtractPath(
 			for _, arg := range args[1:] {
 				if !arg.IsA(KLiteral) {
 					// We use the fallback parser because we can't really transpile non-literals safely
-					return FromArgList(kind, args)
+					var rest any
+					if len(args) > 2 {
+						rest = args[2:]
+					}
+					return New(kind, "this", seqGet(args, 0), "expression", seqGet(args, 1), "expressions", rest)
 				}
 
 				text := arg.Name()
@@ -1291,14 +1588,10 @@ func jsonExtractSegments(name string, quotedIndex bool /*=True*/, op string /*=N
 
 		var segments []string
 		for _, segment := range path.Expressions() {
-			escape := segment.ArgB("quoted")
 			p := g.sql(segment)
 			if p != "" {
 				if segment.IsA(KJSONPathPart) && (quotedIndex || !segment.IsA(KJSONPathSubscript)) {
-					if escape {
-						p = g.escapeStr(p, true, "", "", false)
-					}
-
+					p = g.escapeStr(p, true, "", "", false)
 					p = g.d.S.QUOTE_START + p + g.d.S.QUOTE_END
 				}
 
@@ -1370,8 +1663,26 @@ func arrayCompactSQL(g *Generator, e *Expr) string {
 
 // removeFromArrayUsingFilter mirrors dialect.remove_from_array_using_filter.
 func removeFromArrayUsingFilter(g *Generator, e *Expr) string {
-	lambdaID := ToIdentifier("_u", nil)
-	cond := New(KNEQ, "this", lambdaID, "expression", e.Expression())
+	return removeFromArrayUsingFilterOpts(g, e, nil, true)
+}
+
+// removeFromArrayUsingFilterOpts mirrors dialect.remove_from_array_using_filter with keyword options.
+func removeFromArrayUsingFilterOpts(g *Generator, e *Expr, keep func(lambdaID, removalVal *Expr) *Expr, supportsNullableArrays bool) string {
+	removalValue := e.Expression()
+	taken := make(StrSet)
+	for id := range removalValue.FindAll(KIdentifier) {
+		taken[pyLower(id.Name())] = struct{}{}
+	}
+	lambdaID := ToIdentifier(findNewName(taken, "_u"), nil)
+	if removalValue.IsA(KPredicate, KConnector, KNot) {
+		removalValue = ParenExpr(removalValue, true)
+	}
+	var cond *Expr
+	if keep != nil {
+		cond = keep(lambdaID, removalValue)
+	} else {
+		cond = New(KNullSafeNEQ, "this", lambdaID, "expression", removalValue)
+	}
 
 	filterSQL := g.sql(New(
 		KArrayFilter,
@@ -1379,27 +1690,26 @@ func removeFromArrayUsingFilter(g *Generator, e *Expr) string {
 		"expression", New(KLambda, "this", cond, "expressions", []*Expr{lambdaID}),
 	))
 
-	// Handle NULL propagation for ArrayRemove
-	sourceNullPropagation := e.ArgB("null_propagation")
-	targetNullPropagation := g.d.S.ARRAY_FUNCS_PROPAGATES_NULLS
-
-	// Source propagates NULLs (Snowflake), target doesn't (DuckDB):
-	// When removal value is NULL, return NULL instead of applying filter
-	if sourceNullPropagation && !targetNullPropagation {
-		removalValue := e.Expression()
-
-		// Optimization: skip wrapper if removal value is a non-NULL literal
-		// (e.g., 5, 'a', TRUE) or an array literal (e.g., [1, 2])
-		if (removalValue.IsA(KLiteral) && !removalValue.IsA(KNull)) || removalValue.IsA(KArray) {
+	if truthy(e.Arg("null_propagation")) {
+		operand := removalValue.Unnest()
+		if operand.IsA(KLiteral, KBoolean, KArray) {
 			return filterSQL
 		}
-
-		return g.sql(New(
-			KIf,
-			"this", New(KIs, "this", removalValue, "expression", New(KNull)),
-			"true", New(KNull),
-			"false", filterSQL,
-		))
+		for operand.IsA(KNeg) {
+			operand = operand.This().Unnest()
+		}
+		if operand.IsNumber() {
+			return filterSQL
+		}
+		if supportsNullableArrays {
+			return g.sql(New(
+				KIf,
+				"this", exprIs(removalValue, Null()),
+				"true", Null(),
+				"false", filterSQL,
+			))
+		}
+		g.unsupported("ClickHouse cannot return a NULL array when the ARRAY_REMOVE target is NULL")
 	}
 
 	return filterSQL
@@ -1534,6 +1844,16 @@ func dialectBuildLike(kind Kind, notLike bool /*=False*/) FuncBuilder {
 	}
 }
 
+// regexpCaptureGroupCount mirrors dialect.regexp_capture_group_count (-1 means None).
+func regexpCaptureGroupCount(pattern *Expr) int {
+	if pattern != nil && (pattern.IsString() || pattern.IsA(KRawString)) {
+		if re, err := regexp.Compile(pattern.Name()); err == nil {
+			return re.NumSubexp()
+		}
+	}
+	return -1
+}
+
 // buildRegexpExtract mirrors dialect.build_regexp_extract(expr_type).
 func buildRegexpExtract(kind Kind) FuncBuilder {
 	return func(args []*Expr, d *Dialect) *Expr {
@@ -1561,6 +1881,11 @@ func buildRegexpExtract(kind Kind) FuncBuilder {
 
 // explodeToUnnestSQL mirrors dialect.explode_to_unnest_sql.
 func explodeToUnnestSQL(g *Generator, e *Expr) string {
+	return explodeToUnnestSQLOpts(g, e, true)
+}
+
+// explodeToUnnestSQLOpts mirrors dialect.explode_to_unnest_sql(supports_left_join_unnest=...).
+func explodeToUnnestSQLOpts(g *Generator, e *Expr, supportsLeftJoinUnnest bool) string {
 	this := e.This()
 	alias := e.ArgE("alias")
 
@@ -1583,11 +1908,17 @@ func explodeToUnnestSQL(g *Generator, e *Expr) string {
 		), true)
 
 		crossJoinExpr = New(KLateral, "this", lateralSubquery.QuerySubquery(nil, true))
-	} else if this.IsA(KExplode) {
+	} else if this.IsA(KExplode, KExplodeOuter) {
 		crossJoinExpr = New(KUnnest, "expressions", []*Expr{this.This()}, "alias", alias)
 	}
 
 	if crossJoinExpr != nil {
+		if e.ArgB("outer") || this.IsA(KExplodeOuter) {
+			if supportsLeftJoinUnnest {
+				return g.sql(New(KJoin, "this", crossJoinExpr, "side", "LEFT", "on", Boolean(true)))
+			}
+			g.unsupported("LEFT JOIN UNNEST is not supported, NULL or empty arrays are dropped")
+		}
 		return g.sql(New(KJoin, "this", crossJoinExpr, "kind", "cross"))
 	}
 
@@ -1604,14 +1935,29 @@ func noMakeIntervalSQL(g *Generator, e *Expr, sep string /*=", "*/) string {
 	var args []any
 	for _, a := range e.args {
 		value := a.val
+		if value == nil {
+			continue
+		}
 		if v, ok := value.(*Expr); ok && v.IsA(KKwarg) {
 			value = v.Expression()
 		}
-
-		args = append(args, dhPyStr(value)+" "+a.key)
+		if value == nil {
+			continue
+		}
+		var valueSQL string
+		if ve, ok := value.(*Expr); ok {
+			if ve.IsString() {
+				valueSQL = ve.Name()
+			} else {
+				valueSQL = g.sql(ve)
+			}
+		} else {
+			valueSQL = dhPyStr(value)
+		}
+		args = append(args, valueSQL+" "+a.key)
 	}
 
-	return "INTERVAL '" + g.formatArgs(sep, args...) + "'"
+	return "INTERVAL " + g.sql(LiteralString(g.formatArgs(sep, args...)))
 }
 
 // lengthOrCharLengthSQL mirrors dialect.length_or_char_length_sql.
@@ -1865,15 +2211,47 @@ func dhConvert(v any, copy bool) *Expr {
 	panic(&ValueError{Msg: fmt.Sprintf("Cannot convert %v", v)})
 }
 
+// arraySortOrder mirrors dialect.array_sort_order. Returns (asc, hasNullsFirst, nullsFirst, ok).
+func arraySortOrder(e *Expr) (asc, hasNullsFirst, nullsFirst, ok bool) {
+	ascExpr := e.ArgE("asc")
+	if ascExpr == nil {
+		ascExpr = Boolean(true)
+	}
+	nfExpr := e.ArgE("nulls_first")
+	if !ascExpr.IsA(KBoolean) {
+		return false, false, false, false
+	}
+	if nfExpr == nil {
+		return ascExpr.ArgB("this"), false, false, true
+	}
+	if !nfExpr.IsA(KBoolean) {
+		return false, false, false, false
+	}
+	return ascExpr.ArgB("this"), true, nfExpr.ArgB("this"), true
+}
+
+// nthValueFromSQL mirrors dialect.nth_value_from_sql.
+func nthValueFromSQL(g *Generator, e *Expr) string {
+	this := g.fn("NTH_VALUE", e.This(), e.Arg("offset"))
+	if !e.HasArgKey("from_first") || e.Arg("from_first") == nil {
+		return this
+	}
+	dir := "LAST"
+	if e.ArgB("from_first") {
+		dir = "FIRST"
+	}
+	return this + " FROM " + dir
+}
+
 // dhBinop mirrors Expr._binop(klass, other) (i.e. the Python operator overloads `a + b`, `a.eq(b)`...).
 func dhBinop(klass Kind, self *Expr, other any) *Expr {
-	this := self.Copy()
 	o := dhConvert(other, true)
-	if !this.IsA(klass) && !o.IsA(klass) {
-		this = wrapIfKind(this, KBinary)
-		o = wrapIfKind(o, KBinary)
+	if klass == KIs && o.IsA(KNot) && o.This().IsA(KNull, KBoolean) {
+		p := exprBinopRaw(KIs, self.Copy(), o.This())
+		p.Set("negate", true)
+		return p
 	}
-	return New(klass, "this", this, "expression", o)
+	return exprBinopRaw(klass, self.Copy(), o)
 }
 
 // dhFunc mirrors exp.func(name, *args) with the default dialect (args: *Expr, string or int).

@@ -2,6 +2,7 @@ package sqlengine
 
 import (
 	"math/big"
+	"regexp"
 	"strings"
 )
 
@@ -44,21 +45,47 @@ func postgresToInterval(interval any) *Expr {
 	return result
 }
 
+var postgresSimpleIntervalRE = regexp.MustCompile(`\A\s*(?:[+-]?\s*[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*[a-zA-Z]+\s*\z`)
+
+var postgresMakeIntervalKwargs = map[string]string{
+	"years":  "year",
+	"months": "month",
+	"weeks":  "week",
+	"days":   "day",
+	"hours":  "hour",
+	"mins":   "minute",
+	"secs":   "second",
+}
+
+// postgresBuildMakeInterval mirrors parsers.postgres._build_make_interval.
+func postgresBuildMakeInterval(args []*Expr, _ *Dialect) *Expr {
+	argNames := []string{"year", "month", "week", "day", "hour", "minute", "second"}
+	kv := make([]any, 0, len(args)*2)
+	for i := 0; i < len(args) && i < len(argNames); i++ {
+		key := argNames[i]
+		value := args[i]
+		if value.IsA(KKwarg) {
+			if mapped, ok := postgresMakeIntervalKwargs[pyLower(value.This().Name())]; ok {
+				key = mapped
+			}
+		}
+		kv = append(kv, key, value)
+	}
+	return New(KMakeInterval, kv...)
+}
+
 // postgresBuildGenerateSeries mirrors parsers.postgres._build_generate_series.
 func postgresBuildGenerateSeries(args []*Expr, d *Dialect) *Expr {
-	// The goal is to convert step values like '1 day' or INTERVAL '1 day' into INTERVAL '1' day
-	// Note: postgres allows calls with just two arguments -- the "step" argument defaults to 1
+	// Normalize simple interval strings for transpilation, preserving other step expressions.
 	step := seqGet(args, 2)
-	if step != nil {
-		if step.IsString() {
-			args[2] = postgresToInterval(step.Arg("this"))
-		} else if step.IsA(KInterval) && !step.ArgB("unit") {
-			var inner any
-			if t := step.This(); t != nil {
-				inner = t.Arg("this")
-			}
-			args[2] = postgresToInterval(inner)
+	if step != nil && step.IsString() && postgresSimpleIntervalRE.MatchString(step.ThisS()) {
+		interval := postgresToInterval(step.Arg("this"))
+		if strings.Contains(interval.This().Name(), ".") {
+			interval.Set("fraction_in_string", true)
+		} else {
+			interval.Set("fraction_in_string", nil)
 		}
+		args[2] = interval
 	}
 
 	return FromArgList(KExplodingGenerateSeries, args)
@@ -141,6 +168,9 @@ func customizePostgresParser(d *Dialect) {
 	P.PROPERTY_PARSERS["SET"] = noKwargsE(func(p *Parser) *Expr {
 		return p.expression(New(KSetConfigProperty, "this", p.parseSet(false, false)))
 	})
+	P.PROPERTY_PARSERS["TABLESPACE"] = noKwargsE(func(p *Parser) *Expr {
+		return p.expression(New(KTableSpaceProperty, "this", p.parseIdVar(true, nil)))
+	})
 
 	P.PLACEHOLDER_PARSERS[TK_PLACEHOLDER] = func(p *Parser) *Expr {
 		return p.expression(New(KPlaceholder, "jdbc", true))
@@ -153,11 +183,14 @@ func customizePostgresParser(d *Dialect) {
 	P.FUNCTIONS["BIT_AND"] = fromArgList(KBitwiseAndAgg)
 	P.FUNCTIONS["BIT_OR"] = fromArgList(KBitwiseOrAgg)
 	P.FUNCTIONS["BIT_XOR"] = fromArgList(KBitwiseXorAgg)
+	P.FUNCTIONS["BTRIM"] = fromArgList(KTrim)
+	P.FUNCTIONS["CARDINALITY"] = fromArgList(KArraySize)
 	P.FUNCTIONS["VERSION"] = fromArgList(KCurrentVersion)
 	P.FUNCTIONS["DATE_TRUNC"] = buildTimestampTrunc
 	P.FUNCTIONS["DIV"] = func(args []*Expr, d *Dialect) *Expr {
 		return CastExpr(binaryFromFunction(KIntDiv)(args, d), DT_DECIMAL, true, nil)
 	}
+	P.FUNCTIONS["EVERY"] = fromArgList(KLogicalAnd)
 	P.FUNCTIONS["GENERATE_SERIES"] = postgresBuildGenerateSeries
 	P.FUNCTIONS["GET_BIT"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KGetbit, "this", seqGet(args, 0), "expression", seqGet(args, 1), "zero_is_msb", true)
@@ -167,6 +200,8 @@ func customizePostgresParser(d *Dialect) {
 	P.FUNCTIONS["LENGTH"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KLength, "this", seqGet(args, 0), "encoding", seqGet(args, 1))
 	}
+	P.FUNCTIONS["MAKE_DATE"] = fromArgList(KDateFromParts)
+	P.FUNCTIONS["MAKE_INTERVAL"] = postgresBuildMakeInterval
 	P.FUNCTIONS["MAKE_TIME"] = fromArgList(KTimeFromParts)
 	P.FUNCTIONS["MAKE_TIMESTAMP"] = fromArgList(KTimestampFromParts)
 	P.FUNCTIONS["NOW"] = fromArgList(KCurrentTimestamp)
@@ -176,13 +211,13 @@ func customizePostgresParser(d *Dialect) {
 	P.FUNCTIONS["TO_TIMESTAMP"] = postgresBuildToTimestamp
 	P.FUNCTIONS["UNNEST"] = fromArgList(KExplode)
 	P.FUNCTIONS["SHA256"] = func(args []*Expr, _ *Dialect) *Expr {
-		return New(KSHA2, "this", seqGet(args, 0), "length", LiteralInt(256))
+		return New(KSHA2Digest, "this", seqGet(args, 0), "length", LiteralInt(256))
 	}
 	P.FUNCTIONS["SHA384"] = func(args []*Expr, _ *Dialect) *Expr {
-		return New(KSHA2, "this", seqGet(args, 0), "length", LiteralInt(384))
+		return New(KSHA2Digest, "this", seqGet(args, 0), "length", LiteralInt(384))
 	}
 	P.FUNCTIONS["SHA512"] = func(args []*Expr, _ *Dialect) *Expr {
-		return New(KSHA2, "this", seqGet(args, 0), "length", LiteralInt(512))
+		return New(KSHA2Digest, "this", seqGet(args, 0), "length", LiteralInt(512))
 	}
 	P.FUNCTIONS["LEVENSHTEIN_LESS_EQUAL"] = postgresBuildLevenshteinLessEqual
 	P.FUNCTIONS["JSON_OBJECT_AGG"] = func(args []*Expr, _ *Dialect) *Expr {
@@ -206,13 +241,21 @@ func customizePostgresParser(d *Dialect) {
 		return p.expression(New(KVariadic, "this", p.parseBitwise()))
 	}
 
-	P.FUNCTION_PARSERS["DATE_PART"] = func(p *Parser) *Expr { return postgresParseDatePart(p) }
+	P.FUNCTION_PARSERS["DATE_PART"] = func(p *Parser) *Expr { return postgresParseDatePart(p, p.parseAssignment()) }
 	P.FUNCTION_PARSERS["JSON_AGG"] = func(p *Parser) *Expr {
 		this := p.parseLambda(false)
 		order := p.parseOrder(nil, false)
 		return p.expression(New(KJSONArrayAgg, "this", this, "order", order))
 	}
 	P.FUNCTION_PARSERS["JSONB_EXISTS"] = func(p *Parser) *Expr { return postgresParseJSONBExists(p) }
+	P.FUNCTION_PARSERS["JSON_VALUE"] = func(p *Parser) *Expr { return p.parseJsonValueOpts(false) }
+	P.FUNCTION_PARSERS["STRING_AGG"] = func(p *Parser) *Expr {
+		res := p.parseStringAgg()
+		if res != nil {
+			res.Set("null_separator_is_empty", true)
+		}
+		return res
+	}
 
 	P.RANGE_PARSERS[TK_DAMP] = binaryRangeParser(KArrayOverlaps, false)
 	P.RANGE_PARSERS[TK_DAT] = func(p *Parser, this *Expr) *Expr {
@@ -221,26 +264,43 @@ func customizePostgresParser(d *Dialect) {
 
 	P.STATEMENT_PARSERS[TK_END] = func(p *Parser) *Expr { return p.parseCommitOrRollback() }
 
+	P.UNARY_PARSERS[TK_PLUS] = func(p *Parser) *Expr {
+		return p.expression(New(KPos, "this", p.parseUnary()))
+	}
+	P.UNARY_PARSERS[TK_AT_SIGN] = func(p *Parser) *Expr {
+		return p.expression(New(KAbs, "this", p.parseTerm()))
+	}
 	// The `~` token is remapped from TILDE to RLIKE in Postgres due to the binary REGEXP LIKE operator
 	P.UNARY_PARSERS[TK_RLIKE] = func(p *Parser) *Expr {
 		return p.expression(New(KBitwiseNot, "this", p.parseUnary()))
 	}
 
-	P.COLUMN_OPERATORS[TK_ARROW] = func(p *Parser, this, path *Expr) *Expr {
-		return p.validateExpression(
-			buildJSONExtractPath(KJSONExtract, true, p.s.JSON_ARROWS_REQUIRE_JSON_TYPE, "")([]*Expr{this, path}, p.d),
-			nil,
-		)
+	for _, k := range []TokenType{TK_ARROW, TK_DARROW, TK_HASH_ARROW, TK_DHASH_ARROW, TK_PLACEHOLDER} {
+		delete(P.COLUMN_OPERATORS, k)
 	}
-	P.COLUMN_OPERATORS[TK_DARROW] = func(p *Parser, this, path *Expr) *Expr {
-		return p.validateExpression(
-			buildJSONExtractPath(KJSONExtractScalar, true, p.s.JSON_ARROWS_REQUIRE_JSON_TYPE, "")([]*Expr{this, path}, p.d),
-			nil,
-		)
+	P.JSON_OPERATORS = map[TokenType]columnOperatorFn{
+		TK_ARROW: func(p *Parser, this, path *Expr) *Expr {
+			return p.validateExpression(
+				buildJSONExtractPath(KJSONExtract, true, p.s.JSON_ARROWS_REQUIRE_JSON_TYPE, "")([]*Expr{this, path}, p.d),
+				nil,
+			)
+		},
+		TK_DARROW: func(p *Parser, this, path *Expr) *Expr {
+			return p.validateExpression(
+				buildJSONExtractPath(KJSONExtractScalar, true, p.s.JSON_ARROWS_REQUIRE_JSON_TYPE, "")([]*Expr{this, path}, p.d),
+				nil,
+			)
+		},
+		TK_HASH_ARROW:  buildJSONBExtract,
+		TK_DHASH_ARROW: buildJSONBExtractScalar,
+		TK_PLACEHOLDER: buildJSONBContainsTopKey,
 	}
 
 	P.h.parseFunctionParameter = postgresParseFunctionParameter
-	P.h.parseUniqueKey = postgresParseUniqueKey
+	P.h.buildExtract = postgresBuildExtract
+	P.h.parseConvert = postgresParseConvert
+	P.h.parseUnique = postgresParseUnique
+	P.h.parsePrimaryKey = postgresParsePrimaryKey
 	P.h.parseGeneratedAsIdentity = postgresParseGeneratedAsIdentity
 	P.h.parseUserDefinedType = postgresParseUserDefinedType
 }
@@ -336,21 +396,67 @@ func postgresParseQueryParameter(p *Parser) *Expr {
 }
 
 // postgresParseDatePart mirrors PostgresParser._parse_date_part.
-func postgresParseDatePart(p *Parser) *Expr {
-	part := p.parseType(true, false)
+func postgresParseDatePart(p *Parser, part *Expr) *Expr {
 	p.match(TK_COMMA)
-	value := p.parseBitwise()
-
-	if part != nil && part.IsA(KColumn, KLiteral) {
-		part = VarChecked(part.Name())
+	if part != nil && part.IsString() && isSafeIdentifier(part.Name()) {
+		part = VarChecked(pyUpper(part.Name()))
 	}
 
-	return p.expression(New(KExtract, "this", part, "expression", value))
+	extract := p.buildExtract(part, p.parseAssignment())
+	if extract != nil {
+		extract.Set("date_part", true)
+	}
+	return extract
 }
 
-// postgresParseUniqueKey mirrors PostgresParser._parse_unique_key.
-func postgresParseUniqueKey(p *Parser) *Expr {
-	return nil
+// postgresBuildExtract mirrors PostgresParser._build_extract.
+func postgresBuildExtract(p *Parser, part, value *Expr) *Expr {
+	extract := p.baseBuildExtract(part, value)
+	if extract != nil && part != nil && part.IsA(KVar, KLiteral) {
+		u := pyUpper(part.Name())
+		if u == "DOW" || u == "DOY" {
+			extract.Set("uses_session_timezone", true)
+			if u == "DOW" {
+				extract.Set("zero_based_dow", true)
+			}
+		}
+	}
+	return extract
+}
+
+// postgresParseConvert mirrors PostgresParser._parse_convert.
+func postgresParseConvert(p *Parser, strict bool, safe bool) *Expr {
+	args := p.parseCSV(p.parseAssignment, TK_COMMA)
+	return p.validateExpression(
+		New(KConvertToCharset, "this", seqGet(args, 0), "source", seqGet(args, 1), "dest", seqGet(args, 2)),
+		args,
+	)
+}
+
+// postgresParseUnique mirrors PostgresParser._parse_unique.
+func postgresParseUnique(p *Parser) *Expr {
+	return p.expression(New(
+		KUniqueColumnConstraint,
+		"nulls", p.matchTextSeq("NULLS", "NOT", "DISTINCT"),
+		"this", p.parseSchema(nil),
+		"include", p.parseIndexParams(),
+		"options", p.parseKeyConstraintOptions(),
+	))
+}
+
+// postgresParsePrimaryKey mirrors PostgresParser._parse_primary_key.
+func postgresParsePrimaryKey(p *Parser, wrappedOptional bool, inProps bool, namedPrimaryKey bool) *Expr {
+	this := p.baseParsePrimaryKey(wrappedOptional, inProps, namedPrimaryKey)
+	if this.IsA(KPrimaryKeyColumnConstraint) {
+		this.Set("include", p.parseIndexParams())
+		var existing []string
+		if opts, ok := this.Arg("options").([]string); ok {
+			existing = opts
+		}
+		existing = append(existing, p.parseKeyConstraintOptions()...)
+		this.Set("options", existing)
+	}
+	return this
 }
 
 // postgresParseJSONBExists mirrors PostgresParser._parse_jsonb_exists.

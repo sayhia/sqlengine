@@ -2,6 +2,7 @@ package sqlengine
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -39,7 +40,9 @@ func redshiftBuildDateDelta(exprType Kind) FuncBuilder {
 
 func customizeRedshiftParser(d *Dialect) {
 	P := d.P
+	P.STRING_AGG_DEFAULT_SEPARATOR_SET = true
 
+	delete(P.FUNCTIONS, "CARDINALITY")
 	delete(P.FUNCTIONS, "GET_BIT")
 	P.FUNCTIONS["ADD_MONTHS"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(
@@ -92,6 +95,17 @@ func customizeRedshiftParser(d *Dialect) {
 		return p.expression(New(KCurrentTimestamp, "sysdate", true))
 	}
 
+	P.FUNCTION_PARSERS["LISTAGG"] = func(p *Parser) *Expr { return p.parseStringAgg() }
+	P.FUNCTION_PARSERS["DATE_PART"] = func(p *Parser) *Expr {
+		var part *Expr
+		if p.index >= 2 && p.tokens[p.index-2].Type == TK_IDENTIFIER {
+			part = p.parseAssignment()
+		} else {
+			part = p.parseVarOrString(true)
+		}
+		return postgresParseDatePart(p, part)
+	}
+	P.FUNCTION_PARSERS["PGDATE_PART"] = func(p *Parser) *Expr { return postgresParseDatePart(p, p.parseAssignment()) }
 	P.FUNCTION_PARSERS["OBJECT_TRANSFORM"] = func(p *Parser) *Expr { return redshiftParseObjectTransform(p) }
 
 	P.h.parseTable = redshiftParseTable
@@ -188,7 +202,7 @@ func customizeRedshiftGenerator(d *Dialect) {
 	G := d.G
 	T := G.TRANSFORMS
 
-	for _, k := range []Kind{KPivot, KParseJSON, KAnyValue, KLastDay, KSHA2, KGetbit, KRound, KTryCast} {
+	for _, k := range []Kind{KPivot, KParseJSON, KAnyValue, KLastDay, KSHA2, KGetbit, KIntDiv, KRound, KTryCast} {
 		delete(T, k)
 	}
 
@@ -205,8 +219,8 @@ func customizeRedshiftGenerator(d *Dialect) {
 		return "GETDATE()"
 	}
 	T[KCurrentUserId] = func(g *Generator, e *Expr) string { return "CURRENT_USER_ID" }
-	T[KDateAdd] = dateDeltaSQL("DATEADD", false)
-	T[KDateDiff] = dateDeltaSQL("DATEDIFF", false)
+	T[KDateAdd] = redshiftDateDeltaSQL("DATEADD")
+	T[KDateDiff] = redshiftDateDeltaSQL("DATEDIFF")
 	T[KDistKeyProperty] = func(g *Generator, e *Expr) string { return g.fn("DISTKEY", e.Arg("this")) }
 	T[KDistStyleProperty] = func(g *Generator, e *Expr) string { return g.nakedProperty(e) }
 	T[KExplode] = func(g *Generator, e *Expr) string { return redshiftExplodeSQL(g, e) }
@@ -215,7 +229,9 @@ func customizeRedshiftGenerator(d *Dialect) {
 	T[KGeneratedAsIdentityColumnConstraint] = generatedasidentitycolumnconstraintSQL
 	T[KJSONExtract] = jsonExtractSegments("JSON_EXTRACT_PATH_TEXT", true, "")
 	T[KJSONExtractScalar] = jsonExtractSegments("JSON_EXTRACT_PATH_TEXT", true, "")
-	T[KGroupConcat] = renameFunc("LISTAGG")
+	T[KGroupConcat] = func(g *Generator, e *Expr) string {
+		return groupconcatSQL(g, e, "LISTAGG", ",", true, false)
+	}
 	T[KHex] = func(g *Generator, e *Expr) string {
 		return g.fn("UPPER", g.fn("TO_HEX", g.sqlKey(e, "this")))
 	}
@@ -243,8 +259,8 @@ func customizeRedshiftGenerator(d *Dialect) {
 	}
 	T[KStringToArray] = renameFunc("SPLIT_TO_ARRAY")
 	T[KTableSample] = noTablesampleSQL
-	T[KTsOrDsAdd] = dateDeltaSQL("DATEADD", false)
-	T[KTsOrDsDiff] = dateDeltaSQL("DATEDIFF", false)
+	T[KTsOrDsAdd] = redshiftDateDeltaSQL("DATEADD")
+	T[KTsOrDsDiff] = redshiftDateDeltaSQL("DATEDIFF")
 	T[KUnixToTime] = func(g *Generator, e *Expr) string { return redshiftUnixToTimeSQL(g, e) }
 	T[KSHA2Digest] = func(g *Generator, e *Expr) string {
 		length := e.ArgE("length")
@@ -255,6 +271,8 @@ func customizeRedshiftGenerator(d *Dialect) {
 	}
 
 	// <key>_sql method overrides
+	G.h.bytestringSQL = redshiftBytestringSQL
+	G.h.arraysizeSQL = redshiftArraysizeSQL
 	G.h.unnestSQL = redshiftUnnestSQL
 	G.h.castSQL = redshiftCastSQL
 	G.h.datatypeSQL = redshiftDatatypeSQL
@@ -269,6 +287,32 @@ func customizeRedshiftGenerator(d *Dialect) {
 	G.methods[KApproxQuantile] = redshiftApproxquantileSQL
 	G.methods[KArray] = redshiftArraySQL
 	G.methods[KExplode] = redshiftExplodeSQL
+}
+
+func redshiftDateDeltaSQL(name string) GenFunc {
+	return func(g *Generator, expression *Expr) string {
+		funcName := name
+		unit := unitToVar(expression, "")
+		if unit != nil && !unit.IsA(KVar) {
+			// The underscored functions accept date-part expressions instead of keywords.
+			funcName = strings.Replace(funcName, "DATE", "DATE_", 1)
+		}
+		return g.fn(funcName, unit, expression.Expression(), expression.This())
+	}
+}
+
+func redshiftBytestringSQL(g *Generator, expression *Expr) string {
+	if !expression.ArgB("is_bytes") {
+		return g.sql(LiteralString(expression.ThisS()))
+	}
+	return g.fn("FROM_HEX", LiteralString(postgresHexLatin1(expression.ThisS())))
+}
+
+func redshiftArraysizeSQL(g *Generator, expression *Expr) string {
+	if !expression.ArgB("expression") {
+		return g.fn("GET_ARRAY_LENGTH", expression.This())
+	}
+	return g.baseArraysizeSQL(expression)
 }
 
 func redshiftStpointSQL(g *Generator, expression *Expr) string {

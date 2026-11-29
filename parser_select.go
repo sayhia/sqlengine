@@ -218,21 +218,9 @@ func (p *Parser) baseParseWrappedSelect(table bool) *Expr {
 	var this *Expr
 	if p.matchAny(TK_PIVOT, TK_UNPIVOT) {
 		this = p.parseSimplifiedPivot(p.prev.Type == TK_UNPIVOT)
-	} else if p.match(TK_FROM) {
-		from := p.parseFrom(true, true, true)
-		// Support parentheses for duckdb FROM-first syntax
-		sel := p.parseSelect(false, false, true, true, true, from)
-		if sel != nil {
-			if !sel.ArgB("from_") {
-				sel.Set("from_", from)
-			}
-			this = sel
-		} else {
-			this = chunkBSelectFrom(chunkBSelectStar(), from)
-			this = p.parseQueryModifiers(p.parseSetOperations(this))
-		}
 	} else {
-		if table {
+		// Support parentheses for duckdb FROM-first syntax
+		if table && !p.matchNoAdvance(TK_FROM) && !p.isTableQuery() {
 			this = p.parseTable(false, false, nil, false, false, false, true)
 		} else {
 			this = p.parseSelect(true, false, true, false, true, nil)
@@ -252,15 +240,12 @@ func (p *Parser) baseParseWrappedSelect(table bool) *Expr {
 }
 
 // _parse_select (parser.py L3865).
-func (p *Parser) parseSelect(nested bool, table bool, parseSubqueryAlias bool, parseSetOperation bool, consumePipe bool, from *Expr) *Expr {
+func (p *Parser) parseSelect(nested bool, table bool, parseSubqueryAlias bool, parseSetOperation bool, consumePipe bool, _ *Expr) *Expr {
 	p.enter()
 	defer p.leave()
 	query := p.parseSelectQuery(nested, table, parseSubqueryAlias, parseSetOperation)
 
 	if consumePipe && p.matchNoAdvance(TK_PIPE_GT) {
-		if query == nil && from != nil {
-			query = chunkBSelectFrom(chunkBSelectStar(), from)
-		}
 		if query.IsA(KQuery) {
 			query = p.parsePipeSyntaxQuery(query)
 			if query != nil && table {
@@ -313,6 +298,29 @@ func (p *Parser) parseSelectQuery(nested bool, table bool, parseSubqueryAlias bo
 	var from *Expr
 	if p.matchNoAdvance(TK_FROM) {
 		from = p.parseFrom(true, false, true)
+	}
+	var laterals []*Expr
+	if from != nil {
+		for {
+			lat := p.parseLateral()
+			if lat == nil {
+				break
+			}
+			laterals = append(laterals, lat)
+		}
+	}
+
+	// Hive supports multi-table inserts: FROM x INSERT ... SELECT ... [INSERT ... SELECT ...]
+	if from != nil && p.matchNoAdvance(TK_INSERT) {
+		source := from.This()
+		if len(laterals) > 0 {
+			source.Set("laterals", laterals)
+		}
+		var inserts []*Expr
+		for p.matchNoAdvance(TK_INSERT) {
+			inserts = append(inserts, p.parseStatement())
+		}
+		return p.expressionC(New(KMultitableInserts, "expressions", inserts, "source", source), from.Comments())
 	}
 
 	var this *Expr
@@ -402,6 +410,19 @@ func (p *Parser) parseSelectQuery(nested bool, table bool, parseSubqueryAlias bo
 		}
 
 		this = p.parseQueryModifiers(this)
+	} else if !table && p.isTableQuery() {
+		p.advance(1)
+		comments := p.prevComments
+		only := p.match(TK_ONLY)
+		relation := p.parseWrapped(func() *Expr {
+			return p.parseTableParts(false, false, false, false)
+		}, true)
+		if only && relation != nil {
+			relation.Set("only", true)
+		}
+		p.match(TK_STAR)
+		this = p.expressionC(New(KSelect, "expressions", []*Expr{Star()}, "from_", New(KFrom, "this", relation)), comments)
+		this = p.parseQueryModifiers(this)
 	} else if (table || nested) && p.match(TK_L_PAREN) {
 		comments := p.prevComments
 		this = p.parseWrappedSelect(table)
@@ -435,6 +456,10 @@ func (p *Parser) parseSelectQuery(nested bool, table bool, parseSubqueryAlias bo
 		this = nil
 	}
 
+	if len(laterals) > 0 && this.IsA(KSelect) {
+		this.Set("laterals", append(append([]*Expr{}, laterals...), this.ArgL("laterals")...))
+	}
+
 	if parseSetOperation {
 		return p.parseSetOperations(this)
 	}
@@ -458,12 +483,16 @@ func (p *Parser) parseRecursiveWithSearch() *Expr {
 
 	this := p.parseIdVar(true, nil)
 	expression := chunkBAndE(p.matchTextSeq("SET"), func() *Expr { return p.parseIdVar(true, nil) })
+	to := chunkBAndE(p.matchTextSeq("TO"), p.parseBitwise)
+	default_ := chunkBAndE(p.match(TK_DEFAULT), p.parseBitwise)
 	using := chunkBAndE(p.matchTextSeq("USING"), func() *Expr { return p.parseIdVar(true, nil) })
 	return p.expression(New(
 		KRecursiveWithSearch,
 		"kind", kind,
 		"this", this,
 		"expression", expression,
+		"to", to,
+		"default", default_,
 		"using", using,
 	))
 }
@@ -479,10 +508,15 @@ func (p *Parser) parseWith(skipWithToken bool) *Expr {
 
 	var lastComments []string
 	expressions := []*Expr{}
+	udfs := []*Expr{}
 	for {
 		cte := p.parseCte()
-		if cte.IsA(KCTE) {
-			expressions = append(expressions, cte)
+		if cte != nil {
+			if cte.IsA(KFunctionSpecification) {
+				udfs = append(udfs, cte)
+			} else {
+				expressions = append(expressions, cte)
+			}
 			if len(lastComments) > 0 {
 				cte.AddComments(lastComments, false)
 			}
@@ -491,7 +525,10 @@ func (p *Parser) parseWith(skipWithToken bool) *Expr {
 		if !p.match(TK_COMMA) && !p.match(TK_WITH) {
 			break
 		} else {
-			p.match(TK_WITH)
+			if p.match(TK_WITH) {
+				// handled below via recursive check
+			}
+			recursive = p.match(TK_RECURSIVE) || recursive
 		}
 
 		lastComments = p.prevComments
@@ -502,11 +539,21 @@ func (p *Parser) parseWith(skipWithToken bool) *Expr {
 		recursiveArg = true
 	}
 	search := p.parseRecursiveWithSearch()
+	var cycle *Expr
+	if search != nil && search.Arg("kind") != "CYCLE" && p.matchTextSeqNoAdvance("CYCLE") {
+		cycle = p.parseRecursiveWithSearch()
+	}
+	var udfsArg any
+	if len(udfs) > 0 {
+		udfsArg = udfs
+	}
 	return p.expressionC(New(
 		KWith,
 		"expressions", expressions,
 		"recursive", recursiveArg,
 		"search", search,
+		"cycle", cycle,
+		"udfs", udfsArg,
 	), comments)
 }
 
@@ -557,18 +604,34 @@ func (p *Parser) baseParseCte() *Expr {
 
 // _values_to_select (parser.py L4123).
 func (p *Parser) valuesToSelect(values *Expr) *Expr {
-	if values.Alias() != "" {
-		return chunkBSelectFrom(chunkBSelectStar(), values)
+	sel := chunkBSelectStar()
+	for _, key := range []string{
+		"match", "where", "group", "having", "qualify", "windows", "locks",
+		"order", "limit", "offset", "sample", "cluster", "distribute", "sort", "connect",
+	} {
+		if modifier := values.Arg(key); truthy(modifier) {
+			values.Set(key, nil)
+			sel.Set(key, modifier)
+		}
 	}
-	return chunkBSelectFrom(chunkBSelectStar(), chunkBAlias(values, "_values", true, true))
+	if values.Alias() != "" {
+		return chunkBSelectFrom(sel, values)
+	}
+	return chunkBSelectFrom(sel, chunkBAlias(values, "_values", true, true))
 }
 
 // _parse_table_alias (parser.py L4128).
-func (p *Parser) parseTableAlias(aliasTokens *TokenSet) *Expr {
+func (p *Parser) baseParseTableAlias(aliasTokens *TokenSet) *Expr {
 	// In some dialects, LIMIT and OFFSET can act as both identifiers and keywords (clauses)
 	// so this section tries to parse the clause version and if it fails, it treats the token
 	// as an identifier (alias)
 	if p.canParseLimitOrOffset() {
+		return nil
+	}
+
+	// START is never treated as an implicit alias when followed by WITH, since that
+	// would swallow the beginning of a START WITH ... CONNECT BY clause
+	if upperText(p.curr) == "START" && upperText(p.next) == "WITH" {
 		return nil
 	}
 
@@ -684,6 +747,13 @@ func (p *Parser) parseQueryModifiers(this *Expr) *Expr {
 		for {
 			if parser, ok := p.s.QUERY_MODIFIER_PARSERS[p.curr.Type]; ok {
 				modifierToken := p.curr
+
+				// Defer LIMIT/FETCH after TOP until a set op is built so it applies to the whole result
+				if (modifierToken.Type == TK_LIMIT || modifierToken.Type == TK_FETCH) &&
+					this.ArgE("limit") != nil && truthy(this.ArgE("limit").MetaGet("top")) {
+					break
+				}
+
 				key, expression := parser(p)
 
 				if truthy(expression) {
@@ -698,6 +768,9 @@ func (p *Parser) parseQueryModifiers(this *Expr) *Expr {
 						limitExpr.Set("offset", nil)
 
 						if truthy(offset) {
+							if this.ArgB("offset") {
+								p.raiseError("Found multiple 'OFFSET' clauses", modifierToken)
+							}
 							offsetExpr := New(KOffset, "expression", offset)
 							this.Set("offset", offsetExpr)
 
@@ -706,6 +779,18 @@ func (p *Parser) parseQueryModifiers(this *Expr) *Expr {
 							offsetExpr.Set("expressions", limitByExpressions)
 						}
 					}
+					continue
+				}
+			}
+
+			if upperText(p.curr) == "START" {
+				modifierToken := p.curr
+				connect := p.parseConnect(false)
+				if connect != nil {
+					if this.ArgB("connect") {
+						p.raiseError("Found multiple 'START WITH' clauses", modifierToken)
+					}
+					this.Set("connect", connect)
 					continue
 				}
 			}

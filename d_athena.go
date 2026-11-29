@@ -28,11 +28,16 @@ func customizeAthena(d *Dialect) {
 // ---------------------------------------------------------------------------------------------
 
 func customizeAthenaParser(d *Dialect, trino, hive *Dialect) {
+	P := d.P
+
 	// class AthenaTrinoParser(TrinoParser)
 	atp := cloneParserSettings(trino.P)
+	atp.ParserData = P.ParserData
+	atp.STRING_AGG_DEFAULT_SEPARATOR_SET = trino.P.STRING_AGG_DEFAULT_SEPARATOR_SET
+	atp.STATEMENT_PARSERS[TK_EXECUTE] = func(p *Parser) *Expr { return p.parseCommand() }
 	atp.STATEMENT_PARSERS[TK_USING] = func(p *Parser) *Expr { return p.parseAsCommand(p.prev) }
-
-	P := d.P
+	atp.DDL_SELECT_TOKENS = atp.DDL_SELECT_TOKENS.With(TK_USING)
+	atp.h.parseDdlSelect = athenaTrinoParseDdlSelect
 
 	useTrino := func(p *Parser) {
 		if p.s == P {
@@ -83,6 +88,14 @@ func customizeAthenaParser(d *Dialect, trino, hive *Dialect) {
 		}
 	}
 	P.EXPRESSION_PARSERS = expressionParsers
+}
+
+// athenaTrinoParseDdlSelect mirrors AthenaTrinoParser._parse_ddl_select.
+func athenaTrinoParseDdlSelect(p *Parser) *Expr {
+	if p.match(TK_USING) {
+		return p.parseAsCommand(p.prev)
+	}
+	return p.baseParseDdlSelect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -147,7 +160,8 @@ func athenaGenerateAsHive(e *Expr) bool {
 
 			// Any CREATE TABLE other than CREATE TABLE ... As <query> is Hive
 			if !e.Expression().IsA(KQuery) {
-				return true
+				// CTAS with a leading USING EXTERNAL FUNCTION clause is Trino
+				return !(e.Expression().IsA(KCommand) && pyUpper(e.Expression().Text("this")) == "USING")
 			}
 		} else {
 			// CREATE VIEW is Trino, but CREATE SCHEMA, CREATE DATABASE, etc, is Hive
@@ -190,6 +204,7 @@ func customizeAthenaGenerator(d *Dialect, trino, hive *Dialect) {
 
 	// class AthenaTrinoGenerator(TrinoGenerator)
 	trinoG := cloneGeneratorSettings(trino.G)
+	trinoG.GeneratorData = d.G.GeneratorData
 	trinoG.PROPERTIES_LOCATION[KLocationProperty] = Loc_POST_WITH
 	// AthenaTrinoGenerator.TRANSFORMS copies TrinoGenerator.TRANSFORMS before the Trino dialect class
 	// prunes its unsupported JSONPath parts, so all of PrestoGenerator's JSONPath transforms remain.

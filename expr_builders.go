@@ -290,6 +290,35 @@ func wrapIfKind(expression *Expr, kind Kind) *Expr {
 	return expression
 }
 
+// exprBinopRaw implements the precedence wrapping of Expr._binop on already-owned operands.
+func exprBinopRaw(kind Kind, left, right *Expr) *Expr {
+	// NOT binds more tightly than AND and OR, but more loosely than comparisons and arithmetic.
+	if !kind.IsA(KConnector) {
+		left = wrapIfKind(left, KNot)
+		right = wrapIfKind(right, KNot)
+	}
+	// A repeated operator can chain on the left, but SQL may reject chained predicates.
+	if !left.IsA(kind) || left.IsA(KPredicate) {
+		left = wrapIfKind(left, KBinary)
+	}
+	return New(kind, "this", left, "expression", wrapIfKind(right, KBinary))
+}
+
+// exprBinop mirrors Expr._binop(klass, other) for expression operands.
+func exprBinop(kind Kind, left, right *Expr) *Expr {
+	return exprBinopRaw(kind, left.Copy(), right.Copy())
+}
+
+// exprIs mirrors Expr.is_(other) for expression operands.
+func exprIs(self, other *Expr) *Expr {
+	if other.IsA(KNot) && other.This().IsA(KNull, KBoolean) {
+		predicate := exprBinop(KIs, self, other.This())
+		predicate.Set("negate", true)
+		return predicate
+	}
+	return exprBinop(KIs, self, other)
+}
+
 // applySetOperation mirrors exp._apply_set_operation. opts are extra constructor kwargs
 // (alternating key/value pairs) passed to every set operation node.
 func applySetOperation(expressions []*Expr, setOperation Kind, distinct any, copy bool, opts ...any) *Expr {
@@ -594,7 +623,9 @@ func CastExpr(expression *Expr, to any, copy bool, d *Dialect) *Expr {
 
 		existingCastType := expr.ArgE("to").DTypeOf()
 		newCastType := dataType.DTypeOf()
-		typesAreEquivalent := mapped(existingCastType) == mapped(newCastType)
+		typesAreEquivalent := existingCastType != DT_NONE &&
+			newCastType != DT_NONE &&
+			mapped(existingCastType) == mapped(newCastType)
 
 		if DataTypeIsType(expr.ArgE("to"), []any{dataType}, false) || typesAreEquivalent {
 			return expr
@@ -931,7 +962,11 @@ func (e *Expr) SelectJoin(expression *Expr, on []*Expr, using []*Expr, appendMod
 
 	join := expression
 	if !expression.IsA(KJoin) {
-		join = New(KJoin, "this", expression)
+		join = New(KJoin, "this", expression, "kind", "CROSS")
+	}
+
+	if join.KindText() == "CROSS" && (len(on) > 0 || len(using) > 0 || joinType != "") {
+		join.Set("kind", nil)
 	}
 
 	if join.This().IsA(KSelect) {

@@ -48,17 +48,30 @@ func (p *Parser) parsePipeSyntaxSelect(query *Expr) *Expr {
 	return p.buildPipeCte(query.QuerySelect(sel.Expressions(), false, true), []*Expr{Star()}, nil)
 }
 
-// _parse_pipe_syntax_limit (parser.py L9925).
+// _parse_pipe_syntax_limit (parser.py L10843).
+func exprIsLimitAll(e *Expr) bool {
+	return e != nil && e.IsA(KLimit) && e.Expression().IsA(KVar) && pyUpperEq(e.Expression().Name(), "ALL")
+}
+
 func (p *Parser) parsePipeSyntaxLimit(query *Expr) *Expr {
 	limit := p.parseLimit(nil, false, false)
 	offset := p.parseOffset(nil)
-	if limit != nil {
-		// query.args.get("limit", limit)
+	if limit.IsA(KLimit) {
 		currLimit := limit
 		if query.HasArgKey("limit") {
 			currLimit = query.ArgE("limit")
 		}
-		if chunkFToPy(currLimit.Expression()).cmp(chunkFToPy(limit.Expression())) >= 0 {
+		currIsLimitAll := exprIsLimitAll(currLimit)
+
+		// LIMIT ALL means "no cap", so it's never tighter than a numeric limit.
+		var shouldReplace bool
+		if exprIsLimitAll(limit) {
+			shouldReplace = currIsLimitAll
+		} else {
+			shouldReplace = currIsLimitAll || chunkFToPy(currLimit.Expression()).cmp(chunkFToPy(limit.Expression())) >= 0
+		}
+
+		if shouldReplace {
 			query.QueryLimit(limit, false)
 		}
 	}

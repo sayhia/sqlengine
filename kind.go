@@ -17,14 +17,15 @@ type argSpec struct {
 }
 
 type kindInfo struct {
-	name     string
-	module   string
-	key      string
-	mro      []Kind
-	args     []argSpec
-	flags    kindFlags
-	sqlNames []string
-	isa      KindSet
+	name         string
+	module       string
+	key          string
+	mro          []Kind
+	args         []argSpec
+	varLenArgKey string
+	flags        kindFlags
+	sqlNames     []string
+	isa          KindSet
 }
 
 func init() {
@@ -101,6 +102,7 @@ func (k Kind) SQLName() string {
 }
 
 func (k Kind) isVarLenArgs() bool { return kindInfos[k].flags&kfVarLenArgs != 0 }
+func (k Kind) varLenArgKey() string { return kindInfos[k].varLenArgKey }
 func (k Kind) isSubquery() bool   { return kindInfos[k].flags&kfSubquery != 0 }
 func (k Kind) isCast() bool       { return kindInfos[k].flags&kfCast != 0 }
 func (k Kind) isDataType() bool   { return kindInfos[k].flags&kfDataType != 0 }

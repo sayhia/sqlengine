@@ -18,13 +18,12 @@ func typingPrestoMetadata() ExprMetadataType {
 	)
 	m.annotators(
 		"typing/presto.py:22", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this") },
-		KCeil,
-		KFloor,
 		KRound,
 		KSign,
 	)
-	m.annotators("typing/presto.py:30", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "expression") }, KMod)
-	m.annotators("typing/presto.py:32", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/presto.py:28", func(a *TypeAnnotator, e *Expr) { a.annotateDiv(e, true) }, KDiv)
+	m.annotators("typing/presto.py:29", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "expression") }, KMod)
+	m.annotators("typing/presto.py:31", func(a *TypeAnnotator, e *Expr) {
 		if e.This() != nil {
 			a.annotateByArgs(e, "this")
 		} else {

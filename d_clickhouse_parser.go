@@ -1,7 +1,6 @@
 package sqlengine
 
 import (
-	"fmt"
 	"sync"
 )
 
@@ -165,6 +164,28 @@ func clickhouseResolveAgg(name string) (string, []string, bool) {
 // Parser customization
 // ---------------------------------------------------------------------------------------------
 
+func clickhouseBuildArraySort(name string, asc bool) FuncBuilder {
+	return func(args []*Expr, _ *Dialect) *Expr {
+		if len(args) == 1 {
+			var ascExpr any
+			if !asc {
+				ascExpr = Boolean(false)
+			}
+			return New(KArraySort, "this", args[0], "asc", ascExpr, "nulls_first", Boolean(false))
+		}
+		return New(KAnonymous, "this", name, "expressions", args)
+	}
+}
+
+func clickhouseBuildWithoutExtraArgs(kind Kind, name string) FuncBuilder {
+	return func(args []*Expr, _ *Dialect) *Expr {
+		if len(args) == 1 {
+			return New(kind, "this", args[0])
+		}
+		return New(KAnonymous, "this", name, "expressions", args)
+	}
+}
+
 func customizeClickHouseParser(d *Dialect) {
 	s := d.P
 
@@ -186,25 +207,24 @@ func customizeClickHouseParser(d *Dialect) {
 		s.FUNCTIONS["TOSTARTOF"+unit] = clickhouseBuildTimestampTrunc(unit)
 	}
 	for name, fn := range map[string]FuncBuilder{
-		"ANY":           fromArgList(KAnyValue),
-		"ARRAYCOMPACT":  fromArgList(KArrayCompact),
-		"ARRAYCONCAT":   fromArgList(KArrayConcat),
-		"ARRAYDISTINCT": fromArgList(KArrayDistinct),
-		"ARRAYEXCEPT":   fromArgList(KArrayExcept),
-		"ARRAYSUM":      fromArgList(KArraySum),
-		"ARRAYMAX":      fromArgList(KArrayMax),
-		"ARRAYMIN":      fromArgList(KArrayMin),
-		"ARRAYREVERSE":  fromArgList(KArrayReverse),
-		"ARRAYSLICE":    fromArgList(KArraySlice),
-		"ARRAYFILTER": func(args []*Expr, _ *Dialect) *Expr {
-			return New(KArrayFilter, "this", seqGet(args, 1), "expression", seqGet(args, 0))
-		},
-		"ARRAYMAP": func(args []*Expr, _ *Dialect) *Expr {
-			return New(KTransform, "this", seqGet(args, 1), "expression", seqGet(args, 0))
-		},
+		"ANY":               fromArgList(KAnyValue),
+		"ARRAYCOMPACT":      fromArgList(KArrayCompact),
+		"ARRAYCONCAT":       fromArgList(KArrayConcat),
+		"ARRAYDISTINCT":     fromArgList(KArrayDistinct),
+		"ARRAYEXCEPT":       fromArgList(KArrayExcept),
+		"ARRAYSUM":          fromArgList(KArraySum),
+		"ARRAYMAX":          fromArgList(KArrayMax),
+		"ARRAYMIN":          fromArgList(KArrayMin),
+		"ARRAYREVERSE":      fromArgList(KArrayReverse),
+		"ARRAYREVERSESORT":  clickhouseBuildArraySort("arrayReverseSort", false),
+		"ARRAYSLICE":        fromArgList(KArraySlice),
+		"ARRAYSORT":         clickhouseBuildArraySort("arraySort", true),
+		"ARRAYFILTER":       buildArrayLambdaFunc(KArrayFilter, "arrayFilter", false),
+		"ARRAYMAP":          buildArrayLambdaFunc(KTransform, "arrayMap", false),
 		"CURRENTDATABASE":   fromArgList(KCurrentDatabase),
 		"CURRENTSCHEMAS":    fromArgList(KCurrentSchemas),
 		"COUNTIF":           clickhouseBuildCountIf,
+		"COUNTMATCHES":      fromArgList(KRegexpCount),
 		"CITYHASH64":        fromArgList(KCityHash64),
 		"COSINEDISTANCE":    fromArgList(KCosineDistance),
 		"VERSION":           fromArgList(KCurrentVersion),
@@ -217,9 +237,14 @@ func customizeClickHouseParser(d *Dialect) {
 		"DATESUB":           buildDateDelta(KDateSub, nil, "", false),
 		"DATETRUNC":         fromArgList(KDateTrunc),
 		"FORMATDATETIME":    clickhouseBuildDatetimeFormat(KTimeToStr),
+		"GROUPBITAND":       fromArgList(KBitwiseAndAgg),
+		"GROUPBITOR":        fromArgList(KBitwiseOrAgg),
+		"GROUPBITXOR":       fromArgList(KBitwiseXorAgg),
 		"HAS":               fromArgList(KArrayContains),
 		"ILIKE":             dialectBuildLike(KILike, false),
-		"JSONEXTRACTSTRING": buildJSONExtractPath(KJSONExtractScalar, false, false, ""),
+		"ISINFINITE":        fromArgList(KIsInf),
+		"JSONEXTRACTRAW":    buildJSONExtractPath(KJSONExtract, false, true, ""),
+		"JSONEXTRACTSTRING": buildJSONExtractPath(KJSONExtractScalar, false, true, ""),
 		"LENGTH": func(args []*Expr, _ *Dialect) *Expr {
 			return New(KLength, "this", seqGet(args, 0), "binary", true)
 		},
@@ -235,16 +260,24 @@ func customizeClickHouseParser(d *Dialect) {
 		"TIMESTAMPSUB":  buildDateDelta(KTimestampSub, nil, "", false),
 		"TIMESTAMP_ADD": buildDateDelta(KTimestampAdd, nil, "", false),
 		"TIMESTAMPADD":  buildDateDelta(KTimestampAdd, nil, "", false),
+		"TODAYOFWEEK":   clickhouseBuildWithoutExtraArgs(KDayOfWeekIso, "toDayOfWeek"),
+		"DAYOFWEEK":     clickhouseBuildWithoutExtraArgs(KDayOfWeekIso, "toDayOfWeek"),
+		"TOISOWEEK":     clickhouseBuildWithoutExtraArgs(KWeekOfYear, "toISOWeek"),
+		"TOISOYEAR":     clickhouseBuildWithoutExtraArgs(KYearOfWeekIso, "toISOYear"),
 		"TOMONDAY":      clickhouseBuildTimestampTrunc("WEEK"),
 		"UNIQ":          fromArgList(KApproxDistinct),
 		"MD5":           fromArgList(KMD5Digest),
+		"SHA1":          fromArgList(KSHA1Digest),
 		"SHA256": func(args []*Expr, _ *Dialect) *Expr {
-			return New(KSHA2, "this", seqGet(args, 0), "length", LiteralInt(256))
+			return New(KSHA2Digest, "this", seqGet(args, 0), "length", LiteralInt(256))
 		},
 		"SHA512": func(args []*Expr, _ *Dialect) *Expr {
-			return New(KSHA2, "this", seqGet(args, 0), "length", LiteralInt(512))
+			return New(KSHA2Digest, "this", seqGet(args, 0), "length", LiteralInt(512))
 		},
 		"SPLITBYCHAR":           clickhouseBuildSplitByChar,
+		"TRIMBOTH":              fromArgList(KTrim),
+		"TRIMLEFT":              func(args []*Expr, _ *Dialect) *Expr { return buildTrim(args, true, false) },
+		"TRIMRIGHT":             func(args []*Expr, _ *Dialect) *Expr { return buildTrim(args, false, false) },
 		"SPLITBYREGEXP":         clickhouseBuildSplit(KRegexpSplit),
 		"SPLITBYSTRING":         clickhouseBuildSplit(KSplit),
 		"SUBSTRINGINDEX":        fromArgList(KSubstringIndex),
@@ -269,13 +302,17 @@ func customizeClickHouseParser(d *Dialect) {
 	s.FUNCTION_PARSERS["TUPLE"] = func(p *Parser) *Expr {
 		return FromArgList(KStruct, p.parseFunctionArgs(true))
 	}
-	s.FUNCTION_PARSERS["AND"] = func(p *Parser) *Expr { return AndExpr(p.parseFunctionArgs(false)...) }
-	s.FUNCTION_PARSERS["OR"] = func(p *Parser) *Expr { return OrExpr(p.parseFunctionArgs(false)...) }
-	s.FUNCTION_PARSERS["XOR"] = func(p *Parser) *Expr { return XorExpr(p.parseFunctionArgs(false)...) }
+	s.FUNCTION_PARSERS["AND"] = func(p *Parser) *Expr { return p.parseConnectorFunction(KAnd) }
+	s.FUNCTION_PARSERS["OR"] = func(p *Parser) *Expr { return p.parseConnectorFunction(KOr) }
+	s.FUNCTION_PARSERS["XOR"] = func(p *Parser) *Expr { return clickhouseParseXor(p) }
+	s.FUNCTION_PARSERS["VIEW"] = func(p *Parser) *Expr {
+		return p.expression(New(KAnonymous, "this", "view", "expressions", []*Expr{p.parseSelect(false, false, true, true, true, nil)}))
+	}
 
 	// PROPERTY_PARSERS
 	delete(s.PROPERTY_PARSERS, "DYNAMIC")
 	s.PROPERTY_PARSERS["ENGINE"] = noKwargsE(func(p *Parser) *Expr { return clickhouseParseEngineProperty(p) })
+	s.PROPERTY_PARSERS["REFRESH"] = noKwargsE(func(p *Parser) *Expr { return clickhouseParseAutoRefreshProperty(p) })
 	s.PROPERTY_PARSERS["UUID"] = noKwargsE(func(p *Parser) *Expr {
 		return p.expression(New(KUuidProperty, "this", p.parseString()))
 	})
@@ -308,7 +345,7 @@ func customizeClickHouseParser(d *Dialect) {
 	s.CONSTRAINT_PARSERS["ASSUME"] = func(p *Parser) *Expr { return clickhouseParseAssumeConstraint(p) }
 
 	// ALTER_PARSERS
-	s.ALTER_PARSERS["MODIFY"] = func(p *Parser) any { return anyExpr(clickhouseParseAlterTableModify(p)) }
+	s.ALTER_PARSERS["MODIFY"] = func(p *Parser) any { return anyExpr(clickhouseParseAlterTableAlter(p)) }
 	s.ALTER_PARSERS["REPLACE"] = func(p *Parser) any { return anyExpr(clickhouseParseAlterTableReplace(p)) }
 
 	// PLACEHOLDER_PARSERS
@@ -318,6 +355,7 @@ func customizeClickHouseParser(d *Dialect) {
 	s.STATEMENT_PARSERS[TK_DETACH] = func(p *Parser) *Expr { return clickhouseParseDetach(p) }
 
 	// Method overrides
+	s.h.parseAlterTableAlter = clickhouseParseAlterTableAlter
 	s.h.parseCheckConstraint = clickhouseParseCheckConstraint
 	s.h.parseUserDefinedFunctionExpression = clickhouseParseUserDefinedFunctionExpression
 	s.h.parseTypes = clickhouseParseTypes
@@ -507,12 +545,14 @@ func clickhouseParseBracket(p *Parser, this *Expr) *Expr {
 
 // clickhouseParseGlobalIn mirrors _parse_global_in.
 func clickhouseParseGlobalIn(p *Parser, this *Expr) *Expr {
+	index := p.index - 1
 	isNegated := p.match(TK_NOT)
-	var inExpr *Expr
-	if p.match(TK_IN) {
-		inExpr = p.parseIn(this, false)
-		inExpr.Set("is_global", true)
+	if !p.match(TK_IN) {
+		p.retreat(index)
+		return nil
 	}
+	inExpr := p.parseIn(this, false)
+	inExpr.Set("is_global", true)
 	if isNegated {
 		return p.expression(New(KNot, "this", inExpr))
 	}
@@ -562,11 +602,10 @@ func clickhouseParseCte(p *Parser) *Expr {
 
 // clickhouseParseJoinParts mirrors _parse_join_parts.
 func clickhouseParseJoinParts(p *Parser) (*Token, *Token, *Token) {
-	var isGlobal, kindPre, side, kind *Token
-	if p.match(TK_GLOBAL) {
-		isGlobal = p.prev
+	var method, kindPre, side, kind *Token
+	if p.matchAny(TK_GLOBAL, TK_NATURAL) {
+		method = p.prev
 	}
-
 	if p.matchSet(p.s.JOIN_KINDS) {
 		kindPre = p.prev
 	}
@@ -576,25 +615,26 @@ func clickhouseParseJoinParts(p *Parser) (*Token, *Token, *Token) {
 	if p.matchSet(p.s.JOIN_KINDS) {
 		kind = p.prev
 	}
-
-	second := side
-	if second == nil {
-		second = kind
+	s := side
+	if s == nil {
+		s = kind
 	}
-	third := kindPre
-	if third == nil {
-		third = kind
+	k := kindPre
+	if k == nil {
+		k = kind
 	}
-	return isGlobal, second, third
+	return method, s, k
 }
 
 // clickhouseParseJoin mirrors _parse_join.
 func clickhouseParseJoin(p *Parser, skipJoinToken bool, parseBracket bool, aliasTokens *TokenSet) *Expr {
 	join := p.baseParseJoin(skipJoinToken, true, aliasTokens)
 	if join != nil {
-		method := join.Arg("method")
-		join.Set("method", nil)
-		join.Set("global_", method)
+		if join.ArgS("method") == "GLOBAL" {
+			method := join.Arg("method")
+			join.Set("method", nil)
+			join.Set("global_", method)
+		}
 
 		// tbl ARRAY JOIN arr <-- this should be a `Column` reference, not a `Table`
 		// https://clickhouse.com/docs/en/sql-reference/statements/select/array-join
@@ -606,6 +646,80 @@ func clickhouseParseJoin(p *Parser, skipJoinToken bool, parseBracket bool, alias
 	}
 
 	return join
+}
+
+func clickhouseParseXor(p *Parser) *Expr {
+	args := p.parseFunctionArgs(false)
+	if len(args) > 0 {
+		return XorExpr(args...)
+	}
+	return p.expression(New(KXor))
+}
+
+func clickhouseParseAutoRefreshProperty(p *Parser) *Expr {
+	index := p.index - 1
+	var cadence any
+	if p.matchTexts("EVERY", "AFTER") {
+		cadence = upperText(p.prev)
+	}
+
+	var interval *Expr
+	if cadence != nil {
+		interval = p.parseIntervalOpts(false, false)
+		if interval == nil {
+			p.retreat(index)
+			return nil
+		}
+	}
+
+	var offset *Expr
+	if p.matchTextSeq("OFFSET") {
+		offset = p.parseIntervalOpts(false, false)
+		if offset == nil {
+			p.retreat(index)
+			return nil
+		}
+	}
+
+	var randomize *Expr
+	if p.matchTextSeq("RANDOMIZE", "FOR") {
+		randomize = p.parseIntervalOpts(false, false)
+		if randomize == nil {
+			p.retreat(index)
+			return nil
+		}
+	}
+
+	var dependencies any
+	if p.matchTextSeq("DEPENDS", "ON") {
+		deps := p.parseCSV(func() *Expr { return p.parseTableParts(true, false, false, false) }, TK_COMMA)
+		if len(deps) == 0 {
+			p.retreat(index)
+			return nil
+		}
+		dependencies = deps
+	}
+
+	if cadence == nil && dependencies == nil {
+		p.retreat(index)
+		return nil
+	}
+
+	var settings *Expr
+	if p.matchTextSeq("SETTINGS") {
+		settings = p.parseSettingsProperty()
+	}
+
+	return p.expression(New(
+		KAutoRefreshProperty,
+		"this", interval,
+		"cadence", cadence,
+		"offset", offset,
+		"randomize", randomize,
+		"expressions", dependencies,
+		"settings", settings,
+		"append", p.matchTextSeq("APPEND"),
+	))
 }
 
 // clickhouseParseFunction mirrors _parse_function.
@@ -621,14 +735,7 @@ func clickhouseParseFunction(p *Parser, functions map[string]FuncBuilder, anonym
 	var suffixes []string
 	resolved := false
 	if fn.IsA(KAnonymous) {
-		switch name := fn.Arg("this").(type) {
-		case string:
-			_, suffixes, resolved = clickhouseResolveAgg(name)
-		case *Expr:
-			// Python calls name.endswith(...) on the (non-str) expression and raises AttributeError,
-			// e.g. for quoted function names such as `f`(x).
-			panic(&ValueError{Msg: fmt.Sprintf("'%s' object has no attribute 'endswith'", name.Kind().Name())})
-		}
+		_, suffixes, resolved = clickhouseResolveAgg(fn.Name())
 	}
 
 	if resolved {
@@ -811,11 +918,22 @@ func clickhouseParseAlterTableReplace(p *Parser) *Expr {
 }
 
 // clickhouseParseAlterTableModify mirrors _parse_alter_table_modify.
-func clickhouseParseAlterTableModify(p *Parser) *Expr {
-	if properties := p.parseProperties(false); properties != nil {
-		return p.expression(New(KAlterModifySqlSecurity, "expressions", properties.Expressions()))
+func clickhouseParseAlterTableAlter(p *Parser) *Expr {
+	// MODIFY forms other than MODIFY COLUMN (SQL SECURITY, ORDER BY, TTL, COMMENT, ...)
+	// are parsed as properties, since ALTER can now reach this path too
+	if upperText(p.prev) == "MODIFY" && !p.matchNoAdvance(TK_COLUMN) {
+		if properties := p.parseProperties(false); properties != nil {
+			return p.expression(New(KAlterModifySqlSecurity, "expressions", properties.Expressions()))
+		}
+		return nil
 	}
-	return nil
+
+	// https://clickhouse.com/docs/sql-reference/statements/alter/column#modify-column
+	alter := p.baseParseAlterTableAlter()
+	if p.curr.ok() {
+		return nil
+	}
+	return alter
 }
 
 // clickhouseParseDefiner mirrors _parse_definer.
@@ -824,7 +942,11 @@ func clickhouseParseDefiner(p *Parser) *Expr {
 	if p.match(TK_CURRENT_USER) {
 		return New(KDefinerProperty, "this", New(KVar, "this", upperText(p.prev)))
 	}
-	return New(KDefinerProperty, "this", p.parseString())
+	this := p.parseString()
+	if this == nil {
+		this = p.parseIdVar(true, nil)
+	}
+	return New(KDefinerProperty, "this", this)
 }
 
 // clickhouseParseProjectionDef mirrors _parse_projection_def.
@@ -902,7 +1024,7 @@ func clickhouseParseValue(p *Parser, values bool) *Expr {
 		if !expressions[len(expressions)-1].IsA(KTuple) {
 			wrapped := make([]*Expr, len(expressions))
 			for i, expr := range expressions {
-				wrapped[i] = p.expression(New(KTuple, "expressions", []*Expr{expr}))
+				wrapped[i] = p.expression(New(KTuple, "expressions", []*Expr{expr.Unnest()}))
 			}
 			value.Set("expressions", wrapped)
 		}

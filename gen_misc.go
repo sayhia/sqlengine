@@ -81,7 +81,12 @@ func (g *Generator) whenSQL(expression *Expr) string {
 	thenExpression, _ := thenValue.(*Expr)
 	var then string
 	if thenExpression.IsA(KInsert) {
-		this := g.sqlKey(thenExpression, "this")
+		var this string
+		if g.s.MERGE_ALL_BY_NAME && thenExpression.This().IsA(KStar) {
+			this = "ALL BY NAME"
+		} else {
+			this = g.sqlKey(thenExpression, "this")
+		}
 		if this != "" {
 			this = "INSERT " + this
 		} else {
@@ -95,7 +100,13 @@ func (g *Generator) whenSQL(expression *Expr) string {
 		}
 	} else if thenExpression.IsA(KUpdate) {
 		if thenExpression.ArgE("expressions").IsA(KStar) {
-			then = "UPDATE " + g.sqlKey(thenExpression, "expressions")
+			if g.s.MERGE_ALL_BY_NAME {
+				then = "UPDATE ALL BY NAME"
+			} else {
+				then = "UPDATE " + g.sqlKey(thenExpression, "expressions")
+			}
+		} else if g.s.MERGE_ALL_BY_NAME && len(thenExpression.Expressions()) == 1 && thenExpression.Expressions()[0].IsA(KStar) {
+			then = "UPDATE ALL BY NAME"
 		} else {
 			expressionsSQL := g.expressions(thenExpression, exprsOpts{})
 			if expressionsSQL != "" {
@@ -128,8 +139,31 @@ func (g *Generator) whensSQL(expression *Expr) string {
 	return g.expressions(expression, exprsOpts{sep: strp2(" "), noIndent: true})
 }
 
-// merge_sql (generator.py L4785).
+// merge_sql (generator.py L5285).
+func versionGTE(v [3]int, min []int) bool {
+	for i, m := range min {
+		var vi int
+		if i < len(v) {
+			vi = v[i]
+		}
+		if vi != m {
+			return vi > m
+		}
+	}
+	return true
+}
+
 func (g *Generator) mergeSQL(expression *Expr) string {
+	schemaEvolution := ""
+	if expression.ArgB("schema_evolution") {
+		minVer := g.s.MERGE_SCHEMA_EVOLUTION_MIN_VERSION
+		if len(minVer) > 0 && versionGTE(g.d.Version, minVer) {
+			schemaEvolution = " WITH SCHEMA EVOLUTION"
+		} else {
+			g.unsupported("MERGE WITH SCHEMA EVOLUTION is not supported")
+		}
+	}
+
 	table := expression.This()
 	tableAlias := ""
 
@@ -164,7 +198,7 @@ func (g *Generator) mergeSQL(expression *Expr) string {
 
 	return g.prependCtes(
 		expression,
-		"MERGE INTO "+this+tableAlias+sep+using+sep+on+sep+whens,
+		"MERGE"+schemaEvolution+" INTO "+this+tableAlias+sep+using+sep+on+sep+whens,
 	)
 }
 
@@ -174,21 +208,29 @@ func (g *Generator) tocharSQL(expression *Expr) string {
 	return g.sql(genDCast(expression.This(), DT_TEXT, nil))
 }
 
-// tonumber_sql (generator.py L4820).
+// tonumber_sql (generator.py L5329).
 func (g *Generator) baseTonumberSQL(expression *Expr) string {
 	g.genDUnsupportedArgs(expression, "default")
 	if !g.s.SUPPORTS_TO_NUMBER {
 		g.unsupported("Unsupported TO_NUMBER function")
-		return g.sql(genDCast(expression.This(), DT_DOUBLE, nil))
+		return g.tonumberCastSQL(expression)
 	}
 
 	fmtArg := expression.Arg("format")
 	if !truthy(fmtArg) {
 		g.unsupported("Conversion format is required for TO_NUMBER")
-		return g.sql(genDCast(expression.This(), DT_DOUBLE, nil))
+		return g.tonumberCastSQL(expression)
 	}
 
 	return g.fn("TO_NUMBER", expression.Arg("this"), fmtArg)
+}
+
+// _tonumber_cast_sql (generator.py L5340).
+func (g *Generator) tonumberCastSQL(expression *Expr) string {
+	if expression.ArgB("safe") {
+		return g.sql(New(KTryCast, "this", expression.This(), "to", DataTypeBuild("DOUBLE", nil, false, false)))
+	}
+	return g.sql(genDCast(expression.This(), DT_DOUBLE, nil))
 }
 
 // dictproperty_sql (generator.py L4833).
@@ -216,9 +258,22 @@ func (g *Generator) dictsubpropertySQL(expression *Expr) string {
 	return g.sqlKey(expression, "this") + " " + g.sqlKey(expression, "value")
 }
 
-// duplicatekeyproperty_sql (generator.py L4849).
+// aggregatekeyproperty_sql (generator.py L5359).
+func (g *Generator) aggregatekeypropertySQL(expression *Expr) string {
+	return "AGGREGATE KEY (" + g.expressions(expression, exprsOpts{flat: true}) + ")"
+}
+
+// duplicatekeyproperty_sql (generator.py L5362).
 func (g *Generator) duplicatekeypropertySQL(expression *Expr) string {
 	return "DUPLICATE KEY (" + g.expressions(expression, exprsOpts{flat: true}) + ")"
+}
+
+// nthvalue_sql (generator.py L5479).
+func (g *Generator) nthvalueSQL(expression *Expr) string {
+	if b, ok := expression.Arg("from_first").(bool); ok && !b {
+		g.unsupported("NTH_VALUE FROM LAST is not supported")
+	}
+	return g.functionFallbackSQL(expression)
 }
 
 // uniquekeyproperty_sql (generator.py L4853)
@@ -568,8 +623,9 @@ func (g *Generator) forinSQL(expression *Expr) string {
 	return "FOR " + this + " DO " + expressionSQL
 }
 
-// refresh_sql (generator.py L5081).
+// refresh_sql (generator.py L5598).
 func (g *Generator) refreshSQL(expression *Expr) string {
+	g.genDUnsupportedArgs(expression, "partition_start", "partition_end", "force", "mode")
 	this := g.sqlKey(expression, "this")
 	kind := ""
 	if !expression.This().IsA(KLiteral) {
@@ -673,14 +729,14 @@ func (g *Generator) unixdateSQL(expression *Expr) string {
 	)
 }
 
-// lastday_sql (generator.py L5160).
+// lastday_sql (generator.py L5680).
 func (g *Generator) lastdaySQL(expression *Expr) string {
 	if g.s.LAST_DAY_SUPPORTS_DATE_PART {
 		return g.functionFallbackSQL(expression)
 	}
 
-	unit := expression.Text("unit")
-	if unit != "" && unit != "MONTH" {
+	unit := expression.ArgE("unit")
+	if unit != nil && !pyUpperEq(unit.Name(), "MONTH") {
 		g.unsupported("Date parts are not supported in LAST_DAY.")
 	}
 
@@ -790,13 +846,7 @@ func genDWrap(e *Expr, kind Kind) *Expr {
 
 // genDBinop mirrors Expr._binop(klass, other): both operands are copied (other via convert).
 func genDBinop(kind Kind, this, other *Expr) *Expr {
-	this = this.Copy()
-	other = other.Copy()
-	if !this.IsA(kind) && !other.IsA(kind) {
-		this = genDWrap(this, KBinary)
-		other = genDWrap(other, KBinary)
-	}
-	return New(kind, "this", this, "expression", other)
+	return exprBinop(kind, this, other)
 }
 
 // genDNot mirrors exp.not_(expression, copy=copy) (and Expr.not_(copy=copy)).

@@ -1,5 +1,7 @@
 package sqlengine
 
+import "strings"
+
 // Port of sqlglot/parsers/snowflake.py (sqlglot v30.13.0): module-level builders, the callable
 // tables of SnowflakeParser and its method overrides. Data-only class attributes (token sets,
 // flags, FLATTEN_COLUMNS, UNDROP_OBJECTS, ...) live in the generated zz_parser_settings.go.
@@ -215,7 +217,7 @@ func snowflakeBuildIfFromDiv0Null(args []*Expr, _ *Dialect) *Expr {
 // https://docs.snowflake.com/en/sql-reference/functions/zeroifnull
 func snowflakeBuildIfFromZeroIfNull(args []*Expr, _ *Dialect) *Expr {
 	cond := New(KIs, "this", seqGet(args, 0), "expression", New(KNull))
-	return New(KIf, "this", cond, "true", LiteralInt(0), "false", seqGet(args, 0))
+	return New(KIf, "this", cond, "true", LiteralInt(0), "false", maybeCopy(seqGet(args, 0), true))
 }
 
 // _build_search.
@@ -233,7 +235,7 @@ func snowflakeBuildSearch(args []*Expr, _ *Dialect) *Expr {
 // https://docs.snowflake.com/en/sql-reference/functions/zeroifnull
 func snowflakeBuildIfFromNullIfZero(args []*Expr, _ *Dialect) *Expr {
 	cond := New(KEQ, "this", seqGet(args, 0), "expression", LiteralInt(0))
-	return New(KIf, "this", cond, "true", New(KNull), "false", seqGet(args, 0))
+	return New(KIf, "this", cond, "true", New(KNull), "false", maybeCopy(seqGet(args, 0), true))
 }
 
 // _build_regexp_replace.
@@ -261,15 +263,15 @@ func snowflakeBuildRegexpLike(args []*Expr, _ *Dialect) *Expr {
 // _date_trunc_to_time.
 func snowflakeDateTruncToTime(args []*Expr, d *Dialect) *Expr {
 	trunc := dateTruncToTime(args, d)
-	unit := mapDatePart(trunc.ArgE("unit"), nil)
-	trunc.Set("unit", unit)
-	if trunc.This() == nil {
-		// trunc.this.is_type(...) raises AttributeError when `this` is missing
-		panic(&ValueError{Msg: "'NoneType' object has no attribute 'is_type'"})
-	}
-	isTimeInput := dhIsType(trunc.This(), DT_TIME, DT_TIMETZ)
-	if (trunc.IsA(KTimestampTrunc) && snowflakeIsDateUnit(unit) || isTimeInput) ||
-		(trunc.IsA(KDateTrunc) && !snowflakeIsDateUnit(unit)) {
+	trunc.Set("unit", mapDatePart(trunc.ArgE("unit"), nil))
+	trunc.Set("input_type_preserved", true)
+	return trunc
+}
+
+// _build_trunc.
+func snowflakeBuildTrunc(args []*Expr, d *Dialect) *Expr {
+	trunc := buildTrunc(args, d, true, "", false, true)
+	if trunc.IsA(KDateTrunc) {
 		trunc.Set("input_type_preserved", true)
 	}
 	return trunc
@@ -279,19 +281,36 @@ func snowflakeDateTruncToTime(args []*Expr, d *Dialect) *Expr {
 func snowflakeBuildRegexpExtract(kind Kind) FuncBuilder {
 	return func(args []*Expr, d *Dialect) *Expr {
 		group := seqGet(args, 5)
+		parameters := seqGet(args, 4)
+		inferredGroup := false
+
 		if group == nil {
-			group = LiteralInt(0)
+			inferredGroup = true
+			if parameters != nil && parameters.IsString() && strings.Contains(parameters.Name(), "e") {
+				if regexpCaptureGroupCount(seqGet(args, 1)) == 0 {
+					group = LiteralInt(0)
+				} else {
+					group = LiteralInt(1)
+				}
+			} else {
+				group = LiteralInt(0)
+			}
 		}
 		kv := []any{
 			"this", seqGet(args, 0),
 			"expression", seqGet(args, 1),
 			"position", seqGet(args, 2),
 			"occurrence", seqGet(args, 3),
-			"parameters", seqGet(args, 4),
+			"parameters", parameters,
 			"group", group,
+			"inferred_group", inferredGroup,
 		}
 		if kind == KRegexpExtract {
-			kv = append(kv, "null_if_pos_overflow", d.S.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL)
+			kv = append(kv,
+				"null_if_pos_overflow", d.S.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+				"null_if_no_match", d.S.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+				"empty_if_group_missing", d.S.REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY,
+			)
 		}
 		return New(kind, kv...)
 	}
@@ -343,10 +362,10 @@ func snowflakeBuildRound(args []*Expr, _ *Dialect) *Expr {
 func snowflakeBuildArraySort(args []*Expr, _ *Dialect) *Expr {
 	asc := seqGet(args, 1)
 	nullsFirst := seqGet(args, 2)
-	if nullsFirst == nil && asc.IsA(KBoolean) {
-		nullsFirst = Boolean(!asc.ArgB("this"))
+	if nullsFirst == nil && (asc == nil || asc.IsA(KBoolean)) {
+		nullsFirst = Boolean(asc != nil && !asc.ArgB("this"))
 	}
-	return New(KSortArray, "this", seqGet(args, 0), "asc", asc, "nulls_first", nullsFirst)
+	return New(KArraySort, "this", seqGet(args, 0), "asc", asc, "nulls_first", nullsFirst)
 }
 
 // _build_generator
@@ -533,6 +552,7 @@ func customizeSnowflakeParser(d *Dialect) {
 	F["DAYNAME"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(KDayname, "this", seqGet(args, 0), "abbreviated", true)
 	}
+	F["DAYOFWEEK"] = buildDayofweekZeroBased
 	F["DAYOFWEEKISO"] = fromArgList(KDayOfWeekIso)
 	F["DIV0"] = snowflakeBuildIfFromDiv0
 	F["DIV0NULL"] = snowflakeBuildIfFromDiv0Null
@@ -598,14 +618,11 @@ func customizeSnowflakeParser(d *Dialect) {
 	F["REGEXP_SUBSTR"] = snowflakeBuildRegexpExtract(KRegexpExtract)
 	F["REGEXP_SUBSTR_ALL"] = snowflakeBuildRegexpExtract(KRegexpExtractAll)
 	F["RANDOM"] = func(args []*Expr, _ *Dialect) *Expr {
-		// lower=exp.Literal.number(-9223372036854775808.0), upper=exp.Literal.number(9223372036854775807.0)
-		// (-2^63 / 2^63-1 as floats to avoid overflow). str(float) gives '-9.223372036854776e+18' and
-		// Literal.number stores str(abs(Decimal(...))) for negatives, hence the different casing.
 		return New(
 			KRand,
 			"this", seqGet(args, 0),
-			"lower", New(KNeg, "this", New(KLiteral, "this", "9.223372036854776E+18", "is_string", false)),
-			"upper", New(KLiteral, "this", "9.223372036854776e+18", "is_string", false),
+			"lower", LiteralInt(-9223372036854775808),
+			"upper", LiteralInt(9223372036854775807),
 		)
 	}
 	F["REPLACE"] = buildReplaceWithOptionalReplacement
@@ -653,8 +670,8 @@ func customizeSnowflakeParser(d *Dialect) {
 	F["TIMESTAMP_FROM_PARTS"] = snowflakeBuildTimestampFromParts
 	F["TIMESTAMPNTZFROMPARTS"] = snowflakeBuildTimestampFromParts
 	F["TIMESTAMP_NTZ_FROM_PARTS"] = snowflakeBuildTimestampFromParts
-	F["TRUNC"] = func(args []*Expr, d *Dialect) *Expr { return buildTrunc(args, d, true, "", false, true) }
-	F["TRUNCATE"] = func(args []*Expr, d *Dialect) *Expr { return buildTrunc(args, d, true, "", false, true) }
+	F["TRUNC"] = snowflakeBuildTrunc
+	F["TRUNCATE"] = snowflakeBuildTrunc
 	F["TRY_DECRYPT"] = func(args []*Expr, _ *Dialect) *Expr {
 		return New(
 			KDecrypt,
@@ -775,11 +792,13 @@ func customizeSnowflakeParser(d *Dialect) {
 	FP := P.FUNCTION_PARSERS
 	FP["DATE_PART"] = snowflakeParseDatePart
 	FP["DIRECTORY"] = snowflakeParseDirectory
-	FP["OBJECT_CONSTRUCT_KEEP_NULL"] = func(p *Parser) *Expr { return p.parseJsonObject(false) }
-	FP["LISTAGG"] = func(p *Parser) *Expr { return p.parseStringAgg() }
+	FP["OBJECT_CONSTRUCT_KEEP_NULL"] = snowflakeParseObjectConstructKeepNull
+	FP["LISTAGG"] = snowflakeParseListagg
 	FP["SEMANTIC_VIEW"] = snowflakeParseSemanticView
 	FP["SUBSTR"] = func(p *Parser) *Expr { return p.parseSubstring() }
 	delete(FP, "TRIM")
+
+	P.STRING_AGG_DEFAULT_SEPARATOR_SET = true
 
 	// ALTER_PARSERS
 	P.ALTER_PARSERS["MODIFY"] = func(p *Parser) any { return anyExpr(p.parseAlterTableAlter()) }
@@ -791,20 +810,38 @@ func customizeSnowflakeParser(d *Dialect) {
 	}
 
 	// STATEMENT_PARSERS
+	delete(P.STATEMENT_PARSERS, TK_PIVOT)
+	delete(P.STATEMENT_PARSERS, TK_UNPIVOT)
 	P.STATEMENT_PARSERS[TK_GET] = snowflakeParseGet
+	P.STATEMENT_PARSERS[TK_LIST] = snowflakeParseListStage
 	P.STATEMENT_PARSERS[TK_PUT] = snowflakeParsePut
 	P.STATEMENT_PARSERS[TK_SHOW] = func(p *Parser) *Expr { return p.parseShow() }
 	P.STATEMENT_PARSERS[TK_UNDROP] = snowflakeParseUndrop
 
+	// PRIMARY_PARSERS
+	P.PRIMARY_PARSERS[TK_STAGE_PATH] = func(p *Parser, token *Token) *Expr {
+		return p.expressionTok(VarExpr(token.Text), token)
+	}
+
 	// PROPERTY_PARSERS
+	P.PROPERTY_PARSERS["COPY"] = noKwargsE(snowflakeParseCopyProperty)
 	P.PROPERTY_PARSERS["CREDENTIALS"] = noKwargsE(snowflakeParseCredentialsProperty)
 	P.PROPERTY_PARSERS["FILE_FORMAT"] = noKwargsE(snowflakeParseFileFormatProperty)
+	P.PROPERTY_PARSERS["HYBRID"] = noKwargsE(func(p *Parser) *Expr { return p.expression(New(KHybridProperty)) })
+	P.PROPERTY_PARSERS["IGNORE"] = noKwargsE(snowflakeParseIgnoreProperty)
+	P.PROPERTY_PARSERS["INTERACTIVE"] = noKwargsE(func(p *Parser) *Expr { return p.expression(New(KInteractiveProperty)) })
 	P.PROPERTY_PARSERS["LOCATION"] = noKwargsE(snowflakeParseLocationProperty)
 	P.PROPERTY_PARSERS["ROW"] = noKwargsE(func(p *Parser) *Expr {
 		if p.matchTextSeq("ACCESS", "POLICY") {
 			return snowflakeParseRowAccessPolicy(p)
 		}
 		return p.parseRow()
+	})
+	P.PROPERTY_PARSERS["SCOPED"] = noKwargsE(func(p *Parser) *Expr {
+		if p.matchTexts("TEMP", "TEMPORARY") {
+			return p.expression(New(KTemporaryProperty, "scoped", true))
+		}
+		return nil
 	})
 	P.PROPERTY_PARSERS["TAG"] = noKwargsE(snowflakeParseTag)
 	P.PROPERTY_PARSERS["USING"] = noKwargsE(func(p *Parser) *Expr {
@@ -920,7 +957,6 @@ func customizeSnowflakeParser(d *Dialect) {
 	P.h.parseBracketKeyValue = snowflakeParseBracketKeyValue
 	P.h.parseLateral = snowflakeParseLateral
 	P.h.parseTableParts = snowflakeParseTableParts
-	P.h.parseTable = snowflakeParseTable
 	P.h.parseFunctionCall = snowflakeParseFunctionCall
 	P.h.parseIdVar = snowflakeParseIdVar
 	P.h.parseFileLocation = snowflakeParseFileLocation
@@ -931,6 +967,7 @@ func customizeSnowflakeParser(d *Dialect) {
 	P.h.parseSubstring = snowflakeParseSubstring
 	P.h.buildCast = snowflakeBuildCast
 	P.h.parseWindow = snowflakeParseWindow
+	P.h.parseLimit = snowflakeParseLimit
 }
 
 // snowflakeArrayGenerateRange mirrors SnowflakeParser.FUNCTIONS["ARRAY_GENERATE_RANGE"].
@@ -1126,6 +1163,41 @@ func snowflakeParseWithConstraint(p *Parser) *Expr {
 	return nil
 }
 
+// _parse_copy_property.
+func snowflakeParseCopyProperty(p *Parser) *Expr {
+	if p.matchTextSeq("TAGS") {
+		return p.expression(New(KCopyTagsProperty))
+	}
+	return p.parseCopyProperty()
+}
+
+// _parse_ignore_property.
+func snowflakeParseIgnoreProperty(p *Parser) *Expr {
+	if !p.matchTextSeq("GRANTS") {
+		p.retreat(p.index - 1)
+		return nil
+	}
+	return p.expression(New(KIgnoreGrantsProperty))
+}
+
+// _parse_listagg.
+func snowflakeParseListagg(p *Parser) *Expr {
+	expression := p.parseStringAgg()
+	expression.Set("empty_string_on_empty", true)
+	return expression
+}
+
+// _parse_object_construct_keep_null.
+func snowflakeParseObjectConstructKeepNull(p *Parser) *Expr {
+	index := p.index
+	column := p.parseColumn()
+	if column != nil && column.IsStar() {
+		return p.expression(New(KJSONObject, "expressions", []*Expr{column}))
+	}
+	p.retreat(index)
+	return p.parseJsonObject(false)
+}
+
 // _parse_with_property.
 func snowflakeParseWithProperty(p *Parser) any {
 	if p.match(TK_TAG) {
@@ -1245,7 +1317,7 @@ func snowflakeParseTableParts(p *Parser, schema bool, isDbReference bool, wildca
 	var table *Expr
 	if p.matchNoAdvance(TK_STRING) {
 		table = p.parseString()
-	} else if p.matchTextSeqNoAdvance("@") {
+	} else if p.matchNoAdvance(TK_STAGE_PATH) {
 		table = snowflakeParseLocationPath(p)
 	}
 
@@ -1271,24 +1343,6 @@ func snowflakeParseTableParts(p *Parser, schema bool, isDbReference bool, wildca
 		table = p.expression(New(KTable, "this", table, "format", fileFormat, "pattern", pattern))
 	} else {
 		table = p.baseParseTableParts(schema, isDbReference, false, fast)
-	}
-
-	return table
-}
-
-// _parse_table.
-func snowflakeParseTable(p *Parser, schema bool, joins bool, aliasTokens *TokenSet, parseBracket bool, isDbReference bool, parsePartition bool, consumePipe bool) *Expr {
-	// consume_pipe is not forwarded to super() (it falls back to its default, False)
-	table := p.baseParseTable(schema, joins, aliasTokens, parseBracket, isDbReference, parsePartition, false)
-	if table.IsA(KTable) && table.This().IsA(KTableFromRows) {
-		tableFromRows := table.This()
-		for _, at := range KTableFromRows.ArgTypes() {
-			if at.name != "this" {
-				tableFromRows.Set(at.name, table.Arg(at.name))
-			}
-		}
-
-		table = tableFromRows
 	}
 
 	return table
@@ -1411,13 +1465,25 @@ func snowflakeParseUndrop(p *Parser) *Expr {
 	return p.expression(New(KUndrop, "this", this, "kind", name, "rename", rename))
 }
 
+// _parse_limit.
+func snowflakeParseLimit(p *Parser, this *Expr, top bool, skipLimitToken bool) *Expr {
+	// Only a bare number starts a TOP limit. TOP(x) is a function call.
+	if top && p.curr.Type == TK_TOP && p.next.Type != TK_NUMBER {
+		return this
+	}
+	return p.baseParseLimit(this, top, skipLimitToken)
+}
+
 // _parse_put.
 func snowflakeParsePut(p *Parser) *Expr {
-	if p.curr.Type != TK_STRING {
+	if p.curr.Type != TK_STRING && p.curr.Type != TK_URI_START {
 		return p.parseAsCommand(p.prev)
 	}
 
 	this := p.parseString()
+	if this == nil {
+		this = LiteralString(snowflakeParseLocationPath(p).Name())
+	}
 	target := snowflakeParseLocationPath(p)
 	properties := p.parseProperties(false)
 	return p.expression(New(KPut, "this", this, "target", target, "properties", properties))
@@ -1445,6 +1511,22 @@ func snowflakeParseGet(p *Parser) *Expr {
 	return p.expression(New(KGet, "this", this, "target", target, "properties", properties))
 }
 
+// _parse_list_stage.
+func snowflakeParseListStage(p *Parser) *Expr {
+	var this *Expr
+	if p.curr.ok() {
+		this = snowflakeParseLocationPath(p)
+	}
+	var pattern *Expr
+	if p.matchTextSeq("PATTERN", "=") {
+		pattern = p.parseString()
+		if pattern == nil {
+			p.raiseError("Expected string after PATTERN =", nil)
+		}
+	}
+	return p.expression(New(KListStage, "this", this, "pattern", pattern))
+}
+
 // _parse_location_property.
 func snowflakeParseLocationProperty(p *Parser) *Expr {
 	p.match(TK_EQ)
@@ -1462,6 +1544,10 @@ func snowflakeParseFileLocation(p *Parser) *Expr {
 
 // _parse_location_path.
 func snowflakeParseLocationPath(p *Parser) *Expr {
+	if p.matchAny(TK_STAGE_PATH, TK_URI_START) {
+		return p.expressionTok(VarExpr(p.prev.Text), p.prev)
+	}
+
 	start := p.curr
 	p.advanceAny(true)
 
@@ -1595,14 +1681,6 @@ func snowflakeBuildCast(p *Parser, strict bool, kv ...any) *Expr {
 
 // _parse_window.
 func snowflakeParseWindow(p *Parser, this *Expr, alias bool) *Expr {
-	if this.IsA(KNthValue) {
-		if p.matchTextSeq("FROM", "FIRST") {
-			this.Set("from_first", true)
-		} else if p.matchTextSeq("FROM", "LAST") {
-			this.Set("from_first", false)
-		}
-	}
-
 	result := p.baseParseWindow(this, alias)
 
 	// Set default window frame for ranking functions if not present

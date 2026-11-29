@@ -22,7 +22,8 @@ func duckdbCustomizeGenerator(d *Dialect) {
 			keys = append(keys, k)
 		}
 	}
-	G.AFTER_HAVING_MODIFIER_TRANSFORMS_KEYS = keys
+	G.AFTER_HAVING_MODIFIER_TRANSFORMS["sample"] = func(g *Generator, e *Expr) string { return g.sqlKey(e, "sample") }
+	G.AFTER_HAVING_MODIFIER_TRANSFORMS_KEYS = append(keys, "sample")
 
 	dateDelta := duckdbDateDeltaToBinaryIntervalOp(true)
 
@@ -345,7 +346,7 @@ func duckdbCustomizeGenerator(d *Dialect) {
 		g.unsupported("SOUNDEX is not supported in DuckDB")
 		return g.fn("SOUNDEX", e.Arg("this"))
 	}
-	M[KSortArray] = duckdbSortarraySQL
+	M[KArraySort] = duckdbSortarraySQL
 	M[KApproxTopK] = func(g *Generator, e *Expr) string {
 		g.unsupported("APPROX_TOP_K cannot be transpiled to DuckDB due to incompatible return types. ")
 		return g.functionFallbackSQL(e)
@@ -494,6 +495,50 @@ func duckdbCustomizeGenerator(d *Dialect) {
 	H.windowSQL = duckdbWindowSQL
 	H.filterSQL = duckdbFilterSQL
 	H.uuidSQL = duckdbUuidSQL
+
+	delete(T, KDayOfWeek)
+	delete(T, KDataType)
+	delete(T, KGroupConcat)
+	delete(T, KTimestampDiff)
+	delete(T, KDatetimeTrunc)
+	delete(M, KNthValue)
+	delete(M, KArraySort)
+
+	T[KMax] = renameFunc("MAX")
+	T[KMin] = renameFunc("MIN")
+	T[KPivot] = transformPreprocess([]func(*Expr) *Expr{duckdbUnqualifyPivotColumns}, nil)
+	T[KTsOrDsDiff] = func(g *Generator, e *Expr) string {
+		unit := "DAY"
+		if u := e.Arg("unit"); truthy(u) {
+			unit = duckdbPyStr(u)
+		}
+		return g.fn(
+			"DATE_DIFF",
+			LiteralString(unit),
+			CastExpr(e.Expression(), DT_TIMESTAMP, true, nil),
+			CastExpr(e.This(), DT_TIMESTAMP, true, nil),
+		)
+	}
+	T[KJSONArray] = duckdbJSONConstructorSQL
+	T[KJSONObject] = duckdbJSONConstructorSQL
+
+	M[KArrayAll] = duckdbArrayallSQL
+	M[KArrayConcatAgg] = duckdbArrayconcataggSQL
+	M[KGroupConcat] = duckdbGroupconcatSQL
+	M[KDatetimeTrunc] = duckdbDatetimetruncSQL
+	M[KTimestampDiff] = duckdbTimestampdiffSQL
+	M[KUnicodeString] = duckdbUnicodestringSQL
+	M[KSimilarTo] = duckdbSimilartoSQL
+	M[KOnConflict] = duckdbOnconflictSQL
+	M[KFormat] = duckdbFormatSQL
+
+	H.datatypeSQL = duckdbDatatypeSQL
+	H.bytestringSQL = duckdbBytestringSQL
+	H.placeholderSQL = duckdbPlaceholderSQL
+	H.inSQL = duckdbInSQL
+	H.intervalSQL = duckdbIntervalSQL
+	H.arrayaggSQL = duckdbArrayaggSQL
+	H.afterLimitModifiers = duckdbAfterLimitModifiers
 }
 
 // duckdbUnsupportedArgs mirrors the @unsupported_args(...) decorator for plain argument names.
@@ -796,7 +841,11 @@ func duckdbTonumberSQL(g *Generator, e *Expr) string {
 	scale := e.ArgE("scale")
 
 	if format == nil && precision != nil && scale != nil {
-		return g.sql(CastExpr(e.This(), "DECIMAL("+precision.Name()+", "+scale.Name()+")", true, MustDialect("duckdb")))
+		to := DataTypeBuild("DECIMAL("+precision.Name()+", "+scale.Name()+")", MustDialect("duckdb"), false, true)
+		if e.ArgB("safe") {
+			return g.sql(New(KTryCast, "this", e.This(), "to", to))
+		}
+		return g.sql(CastExpr(e.This(), to, true, MustDialect("duckdb")))
 	}
 
 	return g.baseTonumberSQL(e)
@@ -846,7 +895,7 @@ func duckdbGeneratorSQL(g *Generator, e *Expr) string {
 // duckdbLambdaSQL mirrors lambda_sql.
 func duckdbLambdaSQL(g *Generator, e *Expr, arrowSep string, wrap bool) string {
 	prefix := ""
-	if e.ArgB("colon") {
+	if !duckdbVersionLT(g.d, 1, 3) {
 		prefix = "LAMBDA "
 		arrowSep = ":"
 		wrap = false
@@ -1394,8 +1443,21 @@ func duckdbTablesampleSQL(g *Generator, e *Expr, tablesampleKeyword string) stri
 // duckdbJoinSQL mirrors join_sql.
 func duckdbJoinSQL(g *Generator, e *Expr) string {
 	kind := e.KindText()
+	side := e.SideText()
+	if kind == "MARK" || kind == "SINGLE" || (side == "RIGHT" && e.IsSemiOrAntiJoin()) {
+		var parts []string
+		if side != "" {
+			parts = append(parts, side)
+		}
+		if kind != "" {
+			parts = append(parts, kind)
+		}
+		return g.baseJoinSQLWithOp(e, "JOIN BY (TYPE "+strings.Join(parts, "_")+")")
+	}
+
 	if !e.ArgB("using") &&
 		!e.ArgB("on") &&
+		!e.ArgB("nearest") &&
 		e.MethodText() == "" &&
 		(kind == "" || kind == "INNER" || kind == "OUTER") {
 		// Some dialects support `LEFT/INNER JOIN UNNEST(...)` without an explicit ON clause

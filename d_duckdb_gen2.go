@@ -1163,19 +1163,22 @@ func duckdbDatetruncSQL(g *Generator, e *Expr) string {
 	unitArg := e.ArgE("unit")
 	date := e.This()
 
-	weekStart, ok := weekUnitToDow(unitArg)
-	unit := unitToStr(e, "DAY")
+	weekStart, ok := duckdbWeekTruncStartDow(unitArg)
+	var unit *Expr
+	if ok {
+		unit = unitToStr(e, "DAY")
+	} else {
+		unit = weekstartUnitToStr(g, e, "DAY", true)
+	}
 
 	var result string
-	if ok && weekStart != 0 {
-		result = g.sql(duckdbBuildWeekTruncExpression(date, weekStart, true))
+	if ok {
+		result = g.sql(duckdbBuildWeekTruncExpression(date, weekStart, true, true))
 	} else {
 		result = g.fn("DATE_TRUNC", unit, date)
 	}
 
-	if e.ArgB("input_type_preserved") &&
-		duckdbIsType(date, DataType_TEMPORAL_TYPES.Items()...) &&
-		!(duckdbIsDateUnit(unit) && duckdbIsType(date, DT_DATE)) {
+	if e.ArgB("input_type_preserved") && duckdbIsType(date, DataType_TEMPORAL_TYPES.Items()...) {
 		return g.sql(New(KCast, "this", result, "to", date.Type()))
 	}
 
@@ -1184,10 +1187,30 @@ func duckdbDatetruncSQL(g *Generator, e *Expr) string {
 
 // duckdbTimestamptruncSQL mirrors timestamptrunc_sql.
 func duckdbTimestamptruncSQL(g *Generator, e *Expr) string {
-	unit := unitToStr(e, "DAY")
 	zone := e.ArgE("zone")
 	timestamp := e.This()
-	dateUnit := duckdbIsDateUnit(unit)
+	weekStart, hasWeekStart := duckdbWeekTruncStartDow(e.ArgE("unit"))
+
+	// The week start emulation below is exact, so avoid weekstart_unit_to_str's degrade warning
+	var unit *Expr
+	if hasWeekStart {
+		unit = unitToStr(e, "DAY")
+	} else {
+		unit = weekstartUnitToStr(g, e, "DAY", true)
+	}
+	dateUnit := duckdbIsDateUnit(unit) || hasWeekStart
+
+	truncExpr := func(this *Expr) *Expr {
+		if hasWeekStart {
+			return duckdbBuildWeekTruncExpression(this, weekStart, true, false)
+		}
+		return New(
+			KDateTrunc,
+			"unit", unit,
+			"this", this,
+			"century_from_zero", e.Arg("century_from_zero"),
+		)
+	}
 
 	if dateUnit && zone != nil {
 		// BigQuery's TIMESTAMP_TRUNC with timezone truncates in the target timezone and returns as UTC.
@@ -1195,11 +1218,15 @@ func duckdbTimestamptruncSQL(g *Generator, e *Expr) string {
 		// 1. First AT TIME ZONE: ensures truncation happens in the target timezone
 		// 2. Second AT TIME ZONE: converts the DATE result back to TIMESTAMPTZ (preserving time component)
 		timestamp = New(KAtTimeZone, "this", timestamp, "zone", zone)
-		resultSQL := g.fn("DATE_TRUNC", unit, timestamp)
-		return g.sql(New(KAtTimeZone, "this", resultSQL, "zone", zone))
+		trunced := truncExpr(timestamp)
+		if trunced.IsA(KDateAdd) {
+			// Parenthesize so the trailing AT TIME ZONE binds to the whole shifted expression
+			trunced = ParenExpr(trunced, true)
+		}
+		return g.sql(New(KAtTimeZone, "this", trunced, "zone", zone))
 	}
 
-	result := g.fn("DATE_TRUNC", unit, timestamp)
+	result := g.sql(truncExpr(timestamp))
 	if e.ArgB("input_type_preserved") {
 		if timestamp.Type() != nil && duckdbIsType(timestamp, DT_TIME, DT_TIMETZ) {
 			dummyDate := New(
@@ -1212,7 +1239,7 @@ func duckdbTimestamptruncSQL(g *Generator, e *Expr) string {
 			return g.sql(New(KCast, "this", result, "to", timestamp.Type()))
 		}
 
-		if duckdbIsType(timestamp, DataType_TEMPORAL_TYPES.Items()...) && !(dateUnit && duckdbIsType(timestamp, DT_DATE)) {
+		if duckdbIsType(timestamp, DataType_TEMPORAL_TYPES.Items()...) {
 			return g.sql(New(KCast, "this", result, "to", timestamp.Type()))
 		}
 	}
@@ -1237,10 +1264,31 @@ func duckdbRoundSQL(g *Generator, e *Expr) string {
 	decimals := e.ArgE("decimals")
 	truncate := e.ArgE("truncate")
 
+	if decimals != nil && e.ArgB("negative_decimals_are_zero") {
+		if decimals.IsInt() {
+			if n, ok := duckdbToPyInt(decimals); ok {
+				if n < 0 {
+					n = 0
+				}
+				decimals = LiteralInt(n)
+			}
+		} else {
+			// DuckDB's DECIMAL overload requires constant precision; SQLite rounds doubles.
+			this = CastExpr(this, DT_DOUBLE, true, nil)
+			// Preserve NULL precision, which GREATEST(decimals, 0) would replace with 0.
+			decimals = New(
+				KIf,
+				"this", New(KLT, "this", decimals, "expression", LiteralInt(0)),
+				"true", LiteralInt(0),
+				"false", decimals.Copy(),
+			)
+		}
+	}
+
 	// DuckDB requires the scale (decimals) argument to be an INT
 	// Some dialects (e.g., Snowflake) allow non-integer scales and cast to an integer internally
 	if decimals != nil && e.ArgB("casts_non_integer_decimals") {
-		if !(decimals.IsInt() || duckdbIsType(decimals, DataType_INTEGER_TYPES.Items()...)) {
+		if !(decimals.IsInt() || duckdbIsType(decimals, duckdbRoundScaleIntegerTypes...)) {
 			decimals = CastExpr(decimals, DT_INT, true, nil)
 		}
 	}
@@ -1433,11 +1481,14 @@ func duckdbApproxquantilesSQL(g *Generator, e *Expr) string {
 // duckdbJsonextractscalarSQL mirrors jsonextractscalar_sql.
 func duckdbJsonextractscalarSQL(g *Generator, e *Expr) string {
 	if e.ArgB("scalar_only") {
-		e = New(
+		jsonValue := New(
 			KJSONExtractScalar,
 			"this", renameFunc("JSON_VALUE")(g, e),
 			"expression", "'$'",
 		)
+		// `->>` binds looser than most operators, so the wrap logic needs the parent
+		jsonValue.parent = e.Parent()
+		e = jsonValue
 	}
 	return duckdbArrowJSONExtractSQL(g, e)
 }
@@ -1519,4 +1570,220 @@ func duckdbUuidSQL(g *Generator, e *Expr) string {
 	}
 
 	return g.baseUuidSQL(e)
+}
+
+func duckdbAfterLimitModifiers(g *Generator, e *Expr) []string {
+	sep := " "
+	locks := g.expressions(e, exprsOpts{key: "locks", sep: &sep})
+	if locks != "" {
+		return []string{" " + locks}
+	}
+	return []string{""}
+}
+
+func duckdbInSQL(g *Generator, e *Expr) string {
+	if unnest := e.ArgE("unnest"); unnest != nil && len(unnest.Expressions()) > 0 {
+		return g.sql(duckdbReplacePlaceholders(duckdbInUnnestTemplate.get().Copy(), map[string]*Expr{
+			"arr":   unnest.Expressions()[0],
+			"value": e.This(),
+		}))
+	}
+	return g.baseInSQL(e)
+}
+
+func duckdbIntervalSQL(g *Generator, e *Expr) string {
+	this := e.This()
+	unit := e.ArgE("unit")
+	if e.ArgB("fraction_in_string") && this != nil && unit != nil && unit.IsA(KVar) {
+		return "INTERVAL '" + this.Name() + " " + g.sql(unit) + "'"
+	}
+	return g.baseIntervalSQL(e)
+}
+
+func duckdbBytestringSQL(g *Generator, e *Expr) string {
+	if !e.ArgB("is_bytes") {
+		return g.baseBytestringSQL(e)
+	}
+	var b strings.Builder
+	for _, r := range e.ArgS("this") {
+		if r >= 0x20 && r <= 0x7e && r != '\\' {
+			b.WriteRune(r)
+		} else {
+			fmt.Fprintf(&b, "\\x%02x", r)
+		}
+	}
+	return g.sql(CastExpr(LiteralString(b.String()), DT_BINARY, true, nil))
+}
+
+func duckdbPlaceholderSQL(g *Generator, e *Expr) string {
+	if e.This() != nil && e.This().IsA(KIdentifier) {
+		return "$" + g.sqlKey(e, "this")
+	}
+	return g.basePlaceholderSQL(e)
+}
+
+func duckdbArrayaggSQL(g *Generator, e *Expr) string {
+	if e.This() != nil && e.This().IsA(KLimit) {
+		g.unsupported("LIMIT inside ARRAY_AGG is not supported in DuckDB")
+	}
+	return g.baseArrayaggSQL(e)
+}
+
+func duckdbArrayallSQL(g *Generator, e *Expr) string {
+	a := ToIdentifier("_a", nil)
+	b := ToIdentifier("_b", nil)
+	return g.fn(
+		"LIST_REDUCE",
+		New(KTransform, "this", e.This(), "expression", e.Expression()),
+		New(KLambda, "this", New(KAnd, "this", a, "expression", b), "expressions", []*Expr{a, b}),
+		Boolean(true),
+	)
+}
+
+func duckdbArrayconcataggSQL(g *Generator, e *Expr) string {
+	this := e.This()
+	if this != nil && this.IsA(KLimit) {
+		g.unsupported("LIMIT in ARRAY_CONCAT_AGG cannot be transpiled to DuckDB")
+		this = this.This()
+	}
+	inner := this
+	if this != nil && this.IsA(KOrder) {
+		inner = this.This()
+	}
+	return g.fn(
+		"FLATTEN",
+		New(
+			KFilter,
+			"this", New(KArrayAgg, "this", this),
+			"expression", New(KWhere, "this", New(KNot, "this", New(KIs, "this", inner.Copy(), "expression", Null()))),
+		),
+	)
+}
+
+func duckdbGroupconcatSQL(g *Generator, e *Expr) string {
+	sep := e.ArgE("separator")
+	if e.ArgB("null_separator_is_empty") && sep != nil && !sep.IsString() {
+		e.Set("separator", New(KCoalesce, "this", sep, "expressions", []*Expr{LiteralString("")}))
+	}
+	return groupconcatSQL(g, e, "LISTAGG", ",", false, false)
+}
+
+func duckdbDatetimetruncSQL(g *Generator, e *Expr) string {
+	this := CastExpr(e.This(), DT_DATETIME, true, nil)
+	if weekStart, ok := duckdbWeekTruncStartDow(e.ArgE("unit")); ok {
+		return g.sql(duckdbBuildWeekTruncExpression(this, weekStart, true, false))
+	}
+	return g.fn("DATE_TRUNC", unitToStr(e, "DAY"), this)
+}
+
+func duckdbTimestampdiffSQL(g *Generator, e *Expr) string {
+	unit := e.ArgE("unit")
+	if duckdbIsNanosecondUnit(unit) {
+		return duckdbHandleNanosecondDiff(g, e.This(), e.Expression())
+	}
+
+	unitStr := ""
+	if unit != nil && (unit.IsA(KVar) || unit.IsA(KLiteral)) {
+		unitStr = pyUpper(unit.Name())
+	}
+
+	if e.ArgB("boundary_for_date") &&
+		e.This() != nil && duckdbIsType(e.This(), DT_DATE, DT_DATETIME, DT_TIMESTAMP) &&
+		e.Expression() != nil && duckdbIsType(e.Expression(), DT_DATE, DT_DATETIME, DT_TIMESTAMP) {
+		return duckdbDateDiffSQL(g, New(
+			KDateDiff,
+			"this", e.This(),
+			"expression", e.Expression(),
+			"unit", unit,
+			"date_part_boundary", true,
+		))
+	}
+
+	this := e.This()
+	if this != nil && (this.IsA(KNull) || this.IsA(KLiteral)) {
+		this = CastExpr(this, DT_TIMESTAMPTZ, true, nil)
+	}
+	expr := e.Expression()
+	if expr != nil && (expr.IsA(KNull) || expr.IsA(KLiteral)) {
+		expr = CastExpr(expr, DT_TIMESTAMPTZ, true, nil)
+	}
+
+	if unitStr == "DAY" {
+		dateSub := duckdbFunc("DATE_SUB", LiteralString("HOUR"), expr, this)
+		return g.sql(New(KIntDiv, "this", dateSub, "expression", LiteralInt(24)))
+	}
+
+	return g.fn("DATE_SUB", unitToStr(e, "DAY"), expr, this)
+}
+
+func duckdbUnicodestringSQL(g *Generator, e *Expr) string {
+	escape := e.ArgE("escape")
+	esc := "\\"
+	if escape != nil {
+		esc = escape.Name()
+	}
+	text, err := decodeUnicodeEscapes(e.Name(), esc, true)
+	if err != nil {
+		text = e.Name()
+	}
+	return g.sql(LiteralString(text))
+}
+
+func duckdbSimilartoSQL(g *Generator, e *Expr) string {
+	expr := e.Expression()
+	var pattern *Expr
+	if expr != nil {
+		pattern = expr.Unnest()
+	}
+	if pattern != nil && pattern.IsString() && (e.Parent() == nil || !e.Parent().IsA(KEscape)) && !strings.ContainsAny(pattern.Name(), `\|*+?{}()[]`) {
+		return g.sql(New(KLike, "this", e.This(), "expression", pattern))
+	}
+	g.unsupported("Cannot translate this SIMILAR TO pattern to DuckDB LIKE")
+	return g.similartoSQL(e)
+}
+
+func duckdbOnconflictSQL(g *Generator, e *Expr) string {
+	if e.ArgKey() == "on_conflict" {
+		g.unsupported("DuckDB does not support ON CONFLICT on table or column constraints")
+		return ""
+	}
+	return g.onconflictSQL(e)
+}
+
+func duckdbFormatSQL(g *Generator, e *Expr) string {
+	exprs := make([]any, 0, 1+len(e.Expressions()))
+	if e.ArgB("is_fmt") {
+		exprs = append(exprs, e.This())
+		for _, x := range e.Expressions() {
+			exprs = append(exprs, x)
+		}
+		return g.fn("FORMAT", exprs...)
+	}
+
+	fmtStr := e.Name()
+	if e.This() != nil && e.This().IsString() && fmtStr == "%S" && len(e.Expressions()) == 1 {
+		return g.fn("UPPER", g.fn("FORMAT", LiteralString("{}"), e.Expressions()[0]))
+	}
+
+	if e.This() != nil && e.This().IsString() && strings.Contains(fmtStr, "%s") &&
+		!strings.Contains(duckdbFormatPercentRE.ReplaceAllString(fmtStr, ""), "%") {
+		f := strings.ReplaceAll(strings.ReplaceAll(fmtStr, "{", "{{"), "}", "}}")
+		f = duckdbFormatPercentRE.ReplaceAllStringFunc(f, func(m string) string {
+			if m == "%%" {
+				return "%"
+			}
+			return "{}"
+		})
+		exprs = append(exprs, LiteralString(f))
+		for _, x := range e.Expressions() {
+			exprs = append(exprs, x)
+		}
+		return g.fn("FORMAT", exprs...)
+	}
+
+	exprs = append(exprs, e.This())
+	for _, x := range e.Expressions() {
+		exprs = append(exprs, x)
+	}
+	return g.fn("PRINTF", exprs...)
 }

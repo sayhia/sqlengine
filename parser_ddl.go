@@ -149,9 +149,7 @@ func (p *Parser) parseWhileblock() *Expr {
 }
 
 // _parse_statement (parser.py L2310).
-func (p *Parser) parseStatement() *Expr {
-	p.enter()
-	defer p.leave()
+func (p *Parser) baseParseStatement() *Expr {
 	if !p.curr.ok() {
 		return nil
 	}
@@ -172,6 +170,10 @@ func (p *Parser) parseStatement() *Expr {
 		return p.parseWhileblock()
 	}
 
+	if p.isTableQuery() {
+		return p.parseSelect(false, false, true, true, true, nil)
+	}
+
 	expression := p.parseExpression()
 	if expression != nil {
 		expression = p.parseSetOperations(expression)
@@ -188,32 +190,60 @@ func (p *Parser) parseStatement() *Expr {
 
 // _parse_drop (parser.py L2334).
 func (p *Parser) parseDrop(exists bool) *Expr {
-	start := p.prev
-	temporary := p.match(TK_TEMPORARY)
-	materialized := p.matchTextSeq("MATERIALIZED")
-	iceberg := p.matchTextSeq("ICEBERG")
+	return p.parseDropOpts(exists, "")
+}
 
-	kind := ""
-	if p.matchSet(p.s.CREATABLES) {
-		kind = upperText(p.prev)
+func (p *Parser) parseDropOpts(exists bool, kind string) *Expr {
+	start := p.prev
+	var temporary, materialized, iceberg bool
+	if kind == "" {
+		temporary = p.match(TK_TEMPORARY)
+		materialized = p.matchTextSeq("MATERIALIZED")
+		iceberg = p.matchTextSeq("ICEBERG")
+		if p.matchSet(p.s.CREATABLES) {
+			kind = upperText(p.prev)
+		}
 	}
-	if kind == "" || (iceberg && kind != "" && kind != "TABLE") {
+	if kind == "" || (iceberg && kind != "TABLE") {
 		return p.parseAsCommand(start)
 	}
 
-	concurrently := p.matchTextSeq("CONCURRENTLY")
+	concurrently := kind == "INDEX" && p.s.ID_VAR_TOKENS.Has(p.next.Type) && p.matchTextSeq("CONCURRENTLY")
 	ifExists := exists || p.parseExists(false)
 
-	var this *Expr
+	var tables []*Expr
 	if kind == "COLUMN" {
-		this = p.parseColumn()
+		// A dropped column named after a keyword, like `any` or `charset`, is only a name
+		var name *Expr
+		if !hasUpperText(p.s.NO_PAREN_FUNCTION_PARSERS, upperText(p.curr)) {
+			name = p.parseColumn()
+		}
+		if name == nil {
+			name = p.parseIdVar(true, nil)
+		}
+		if name.IsA(KIdentifier) {
+			name = p.expression(New(KColumn, "this", name))
+		}
+		if name != nil {
+			tables = []*Expr{name}
+		}
+	} else if kind == "TABLE" || kind == "VIEW" {
+		tables = p.parseCSV(func() *Expr {
+			return p.parseTableParts(true, false, false, false)
+		}, TK_COMMA)
 	} else {
-		this = p.parseTableParts(true, kind == "SCHEMA", false, false)
+		if t := p.parseTableParts(true, kind == "SCHEMA", false, false); t != nil {
+			tables = []*Expr{t}
+		}
 	}
 
 	var cluster *Expr
 	if p.match(TK_ON) {
-		cluster = p.parseOnProperty()
+		if kind == "INDEX" || kind == "TRIGGER" {
+			cluster = p.expression(New(KOnProperty, "this", p.parseTableParts(false, false, false, false)))
+		} else {
+			cluster = p.parseOnProperty()
+		}
 	}
 
 	var expressions any
@@ -235,11 +265,12 @@ func (p *Parser) parseDrop(exists bool) *Expr {
 	constraints := p.matchTextSeq("CONSTRAINTS")
 	purge := p.matchTextSeq("PURGE")
 	sync := p.matchTextSeq("SYNC")
+	force := p.matchTextSeq("FORCE")
 
 	return p.expression(New(
 		KDrop,
 		"exists", ifExists,
-		"this", this,
+		"tables", tables,
 		"expressions", expressions,
 		"kind", mappedKind,
 		"temporary", temporary,
@@ -252,12 +283,16 @@ func (p *Parser) parseDrop(exists bool) *Expr {
 		"concurrently", concurrently,
 		"sync", sync,
 		"iceberg", iceberg,
+		"force", force,
 	))
 }
 
 // _parse_exists (parser.py L2380).
 func (p *Parser) parseExists(not bool) bool {
-	return p.matchTextSeq("IF") && (!not || p.match(TK_NOT)) && p.match(TK_EXISTS)
+	if not {
+		return p.matchTextSeq("IF", "NOT", "EXISTS")
+	}
+	return p.matchTextSeq("IF", "EXISTS")
 }
 
 // _parse_create (parser.py L2387).
@@ -301,7 +336,7 @@ func (p *Parser) baseParseCreate() *Expr {
 
 	createTokenType := createToken.Type
 
-	concurrently := p.matchTextSeq("CONCURRENTLY")
+	concurrently := createTokenType == TK_INDEX && p.matchTextSeq("CONCURRENTLY")
 	exists := p.parseExists(true)
 	var this *Expr
 	var expression *Expr
@@ -315,7 +350,11 @@ func (p *Parser) baseParseCreate() *Expr {
 			// properties.expressions.extend(...) mutates the list in place (no parent bookkeeping);
 			// `.expressions` returns a fresh list when the arg is empty, so extending it is a no-op then.
 			if existing := properties.Expressions(); len(existing) > 0 {
-				properties.SetArgRaw("expressions", append(existing, tempProps.Expressions()...))
+				for _, prop := range tempProps.Expressions() {
+					properties.Append("expressions", prop)
+				}
+			} else {
+				properties.Set("expressions", tempProps.Expressions())
 			}
 		} else if tempProps != nil {
 			properties = tempProps
@@ -620,7 +659,8 @@ func (p *Parser) parseSequenceProperties() *Expr {
 			lazySet(&seq, KSequenceProperties, "minvalue", p.parseTerm())
 		} else if p.matchTextSeq("MAXVALUE") {
 			lazySet(&seq, KSequenceProperties, "maxvalue", p.parseTerm())
-		} else if p.match(TK_START_WITH) || p.matchTextSeq("START") {
+		} else if p.matchTextSeq("START") {
+			p.matchTextSeq("WITH")
 			p.matchTextSeq("=")
 			lazySet(&seq, KSequenceProperties, "start", p.parseTerm())
 		} else if p.matchTextSeq("CACHE") {
@@ -770,7 +810,7 @@ func (p *Parser) parseTriggerForEach() string {
 }
 
 // _parse_trigger_execute (parser.py L2784).
-func (p *Parser) parseTriggerExecute() *Expr {
+func (p *Parser) baseParseTriggerExecute() *Expr {
 	if !p.match(TK_EXECUTE) {
 		return nil
 	}

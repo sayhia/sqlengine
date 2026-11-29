@@ -17,6 +17,8 @@ func customizeDatabricks(d *Dialect) {
 func customizeDatabricksParser(d *Dialect) {
 	P := d.P
 
+	P.STATEMENT_PARSERS[TK_OPTIMIZE] = databricksParseOptimize
+
 	F := P.FUNCTIONS
 	F["IFF"] = fromArgList(KIf)
 	F["GETDATE"] = fromArgList(KCurrentTimestamp)
@@ -28,7 +30,12 @@ func customizeDatabricksParser(d *Dialect) {
 		return New(KUniform, "this", seqGet(args, 0), "expression", seqGet(args, 1), "seed", seqGet(args, 2))
 	}
 
-	P.NO_PAREN_FUNCTION_PARSERS["CURDATE"] = databricksParseCurdate
+	P.NO_PAREN_FUNCTION_PARSERS["CURDATE"] = func(p *Parser) *Expr {
+		return p.expression(p.parseWrapped(func() *Expr { return New(KCurrentDate) }, true))
+	}
+	P.NO_PAREN_FUNCTION_PARSERS["CURRENT_PATH"] = func(p *Parser) *Expr {
+		return p.expression(p.parseWrapped(func() *Expr { return New(KCurrentPath) }, true))
+	}
 
 	FP := P.FUNCTION_PARSERS
 	FP["REGR_AVGX"] = func(p *Parser) *Expr { return p.parseDistinctArgFunction(KRegrAvgx, 1) }
@@ -47,13 +54,35 @@ func customizeDatabricksParser(d *Dialect) {
 	P.h.parseClusterProperty = databricksParseClusterProperty
 }
 
-// databricksParseCurdate mirrors DatabricksParser._parse_curdate.
-func databricksParseCurdate(p *Parser) *Expr {
-	// CURDATE, an alias for CURRENT_DATE, has optional parentheses
-	if p.match(TK_L_PAREN) {
-		p.matchRParen(nil)
+// databricksParseOptimize mirrors DatabricksParser._parse_optimize.
+func databricksParseOptimize(p *Parser) *Expr {
+	start := p.prev
+	table := p.parseTablePartsFastOpts(true)
+	if table != nil && len(table.Parts()) <= 3 {
+		optimize := New(KOptimize, "this", p.validateExpression(table, nil))
+		if p.matchExpr(TK_FULL, optimize) {
+			optimize.Set("full", true)
+		}
+		optimize.Set("where", p.parseWhere(false))
+		if p.matchTextSeq("ZORDER", "BY") {
+			p.addComments(optimize)
+			columns := p.parseWrappedCSV(func() *Expr {
+				if name := p.parseTablePartsFastOpts(true); name != nil {
+					return p.expressionC(chunkCTableToColumn(name, false), name.Comments())
+				}
+				p.raiseError("Expected a column name in ZORDER BY", nil)
+				return nil
+			}, TK_COMMA, false)
+			optimize.Set("zorder", columns)
+		}
+		if !p.curr.ok() {
+			return p.expression(optimize)
+		}
 	}
-	return p.expression(New(KCurrentDate))
+
+	command := p.parseAsCommand(start)
+	command.Set("this", upperText(start))
+	return p.expression(command)
 }
 
 // databricksParsePrimaryKeyPart mirrors DatabricksParser._parse_primary_key_part.
@@ -80,6 +109,7 @@ func databricksParseClusterProperty(p *Parser) *Expr {
 func customizeDatabricksGenerator(d *Dialect) {
 	T := d.G.TRANSFORMS
 
+	T[KCurrentPath] = func(g *Generator, e *Expr) string { return "CURRENT_PATH" }
 	T[KCurrentVersion] = func(g *Generator, e *Expr) string { return "CURRENT_VERSION()" }
 	T[KDateAdd] = dateDeltaSQL("DATEADD", false)
 	T[KDateDiff] = dateDeltaSQL("DATEDIFF", false)
@@ -95,10 +125,8 @@ func customizeDatabricksGenerator(d *Dialect) {
 		)
 	}
 	T[KDatetimeTrunc] = timestamptruncSQL("DATE_TRUNC", false)
-	T[KGroupConcat] = func(g *Generator, e *Expr) string { return groupconcatSQL(g, e, "LISTAGG", ",", true, false) }
 	T[KSelect] = transformPreprocess([]func(*Expr) *Expr{
 		transformEliminateDistinctOn,
-		transformUnnestToExplode,
 		transformAnyToExists,
 	}, nil)
 	T[KJSONExtract] = func(g *Generator, e *Expr) string {
@@ -123,6 +151,7 @@ func customizeDatabricksGenerator(d *Dialect) {
 	T[KCurrentCatalog] = func(g *Generator, e *Expr) string { return "CURRENT_CATALOG()" }
 	delete(T, KRegexpLike)
 	delete(T, KTryCast)
+	delete(T, KUnnest)
 	T[KRegrAvgx] = databricksRegrSQL
 	T[KRegrSxx] = databricksRegrSQL
 	T[KRegrSyy] = databricksRegrSQL
@@ -130,11 +159,110 @@ func customizeDatabricksGenerator(d *Dialect) {
 	d.G.methods[KUniform] = databricksUniformSQL
 
 	h := &d.G.h
+	h.unnestSQL = databricksUnnestSQL
+	h.lateralSQL = databricksLateralSQL
+	h.datatypeSQL = databricksDatatypeSQL
 	h.createSQL = databricksCreateSQL
 	h.columndefSQL = databricksColumndefSQL
 	h.timeserieskeySQL = databricksTimeserieskeySQL
 	h.jsonpathSQL = databricksJsonpathSQL
 	h.clusterpropertySQL = databricksClusterpropertySQL
+}
+
+var databricksTimestampTypes = newDTypeSet(
+	DT_DATETIME, DT_TIME, DT_TIMESTAMP, DT_TIMESTAMPNTZ, DT_TIMESTAMPLTZ, DT_TIMESTAMPTZ,
+)
+
+// databricksUnnestSQL mirrors DatabricksGenerator.unnest_sql.
+func databricksUnnestSQL(g *Generator, e *Expr) string {
+	alias := e.ArgE("alias")
+	offset := e.ArgE("offset")
+	exprs := e.Expressions()
+	multiple := len(exprs) > 1
+	var this *Expr
+	if multiple {
+		this = New(KArraysZip, "expressions", exprs)
+	} else {
+		this = seqGet(exprs, 0)
+	}
+	if this.IsA(KExplodingGenerateSeries) {
+		this = New(KGenerateSeries, "start", this.Arg("start"), "end", this.Arg("end"), "step", this.Arg("step"))
+	}
+
+	var table *Expr
+	if offset != nil {
+		if !offset.IsA(KIdentifier) {
+			offset = ToIdentifier("ordinality", nil)
+		}
+		position := ColumnExpr("pos", nil, nil, nil, nil, nil, true)
+		if off, ok := e.Arg("offset_base").(int); !ok || off != 0 {
+			position = dhBinop(KAdd, CastExpr(position, DT_BIGINT, true, nil), LiteralInt(1))
+		}
+		var firstCol *Expr
+		if multiple {
+			firstCol = ColumnExpr(New(KStar), "col", nil, nil, nil, nil, true)
+		} else {
+			firstCol = New(KStar, "except_", []*Expr{ColumnExpr("pos", nil, nil, nil, nil, nil, true)})
+		}
+		sel := tfmSelectFrom(
+			tfmSelect([]any{firstCol, genEAlias(position, offset)}, false),
+			New(KTable, "this", New(KPosexplode, "this", this)),
+			false,
+		)
+		table = tfmSubquery(sel, nil, false)
+		if alias != nil && len(alias.ArgL("columns")) > 0 {
+			alias.Append("columns", offset)
+		}
+	} else {
+		kind := KExplode
+		if multiple {
+			kind = KInline
+		}
+		table = New(KTable, "this", New(kind, "this", this))
+	}
+
+	if alias != nil {
+		if len(alias.ArgL("columns")) > 0 && alias.This() == nil {
+			alias.Set("this", ToIdentifier(g.nextName(), nil))
+		}
+		table.Set("alias", alias)
+	}
+
+	if e.Parent().IsA(KJoin) {
+		table = New(KLateral, "this", table)
+	}
+	return g.sql(table)
+}
+
+// databricksLateralSQL mirrors DatabricksGenerator.lateral_sql.
+func databricksLateralSQL(g *Generator, e *Expr) string {
+	if e.This().IsA(KUnnest) {
+		e.This().Set("alias", e.Arg("alias"))
+		e.Set("alias", nil)
+	}
+	return g.baseLateralSQL(e)
+}
+
+// databricksDatatypeSQL mirrors DatabricksGenerator.datatype_sql.
+func databricksDatatypeSQL(g *Generator, e *Expr) string {
+	// Databricks only supports a timestamp precision of 6 (microseconds) or 7 to 9
+	// (nanoseconds), so drop any other precision it would reject, e.g. TIMESTAMP(0)
+	if dt, ok := e.Arg("this").(DType); ok && databricksTimestampTypes.Has(dt) && len(e.Expressions()) > 0 {
+		param := e.Expressions()[0]
+		if param.IsA(KDataTypeParam) {
+			param = param.This()
+		}
+		if param != nil && param.IsInt() {
+			if pyv, isInt := param.toPyNumber(); pyv != nil && isInt {
+				iv, _ := pyv.Int(nil)
+				n := iv.Int64()
+				if n < 6 || n > 9 {
+					e.Set("expressions", nil)
+				}
+			}
+		}
+	}
+	return hiveDatatypeSQL(g, e)
 }
 
 // databricksCreateSQL mirrors DatabricksGenerator.create_sql.
@@ -176,10 +304,10 @@ func databricksTimeserieskeySQL(g *Generator, e *Expr) string {
 
 // databricksJsonpathSQL mirrors DatabricksGenerator.jsonpath_sql.
 func databricksJsonpathSQL(g *Generator, e *Expr) string {
-	e.Set("escape", nil)
 	path := g.baseJsonpathSQL(e)
 
 	if e.Parent().IsA(KJSONExtractScalar) {
+		path = g.escapeStr(path, true, "", "", false)
 		return g.d.S.QUOTE_START + path + g.d.S.QUOTE_END
 	}
 

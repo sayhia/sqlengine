@@ -235,6 +235,12 @@ func transformEliminateDistinctOn(expression *Expr) *Expr {
 // corresponding expression to avoid creating invalid column references.
 func transformEliminateQualify(expression *Expr) *Expr {
 	if expression.IsA(KSelect) && expression.ArgB("qualify") {
+		parent := expression.Parent()
+		if parent.IsA(KInsert) && parent.Parent().IsA(KMultitableInserts) {
+			// A FROM-first multi-table INSERT branch shares its parent's FROM, so it can't be wrapped
+			panic(&UnsupportedError{Msg: "QUALIFY is not supported in a FROM-first multi-table INSERT branch"})
+		}
+
 		taken := newStrSet(expression.NamedSelects()...)
 		for _, sel := range expression.Selects() {
 			if sel.AliasOrName() == "" {
@@ -292,7 +298,10 @@ func transformEliminateQualify(expression *Expr) *Expr {
 				} else {
 					selectCandidate.Replace(column)
 				}
-			} else if !newStrSet(expression.NamedSelects()...).Has(selectCandidate.Name()) {
+			} else if !newStrSet(expression.NamedSelects()...).Has(selectCandidate.Name()) && selectCandidate.FindAncestor(KWindow) == nil {
+				// A column that is only read by a window function is computed by the window
+				// itself, so projecting it in the subquery is redundant and can even produce
+				// invalid SQL, e.g. when the query is grouped
 				tfmSelectAppend(expression, []any{selectCandidate.Copy()}, true, false)
 			}
 		}
@@ -324,6 +333,37 @@ func transformRemovePrecisionParameterizedTypes(expression *Expr) *Expr {
 	}
 
 	return expression
+}
+
+// transformUnnestWithOffset exposes zero-based offsets from UNNEST WITH ORDINALITY.
+func transformUnnestWithOffset(expression *Expr, requireAlias bool, inputColumns *[2]string) *Expr {
+	offset := expression.ArgE("offset")
+	alias := expression.ArgE("alias")
+	offBase, hasOffBase := expression.Arg("offset_base").(int)
+	if hasOffBase && offBase == 0 &&
+		offset.IsA(KIdentifier) &&
+		alias != nil &&
+		len(alias.ArgL("columns")) == 1 &&
+		len(expression.Expressions()) == 1 &&
+		!expression.ArgB("explode_array") {
+		var unnest *Expr = New(KUnnest, "expressions", expression.Expressions(), "offset", true)
+		valueName, ordinalityName := "unnest", "ordinality"
+		if inputColumns != nil {
+			valueName, ordinalityName = inputColumns[0], inputColumns[1]
+			unnest = tfmAlias(unnest, "_u", []any{valueName, ordinalityName}, nil, false)
+		}
+		aliasCols := alias.ArgL("columns")
+		value := tfmAlias(tfmColumn(valueName, nil, nil, true), aliasCols[0], nil, nil, true)
+		value.AddComments(alias.Comments(), false)
+		ordMinusOne := tfmAlias(tfmBinop(KSub, tfmColumn(ordinalityName, nil, nil, true), 1, false), offset, nil, nil, true)
+		query := tfmSelectFrom(tfmSelect([]any{value, ordMinusOne}, true), unnest, false)
+		var tableAlias any = alias.This()
+		if tableAlias == nil && requireAlias {
+			tableAlias = aliasCols[0]
+		}
+		return tfmSubquery(query, tableAlias, false)
+	}
+	return nil
 }
 
 // transformUnqualifyUnnest mirrors transforms.unqualify_unnest: removes references to unnest table
@@ -506,6 +546,10 @@ func transformUnnestToExplodeFull(expression *Expr, unnestUsingArraysZip bool) *
 // transformExplodeProjectionToUnnest mirrors transforms.explode_projection_to_unnest(index_offset):
 // converts explode/posexplode projections into unnests.
 func transformExplodeProjectionToUnnest(indexOffset int) func(*Expr) *Expr {
+	return transformExplodeProjectionToUnnestOpts(indexOffset, false)
+}
+
+func transformExplodeProjectionToUnnestOpts(indexOffset int, unnestMap bool) func(*Expr) *Expr {
 	return func(expression *Expr) *Expr {
 		if expression.IsA(KSelect) {
 			takenSelectNames := newStrSet(expression.NamedSelects()...)
@@ -532,9 +576,49 @@ func transformExplodeProjectionToUnnest(indexOffset int) func(*Expr) *Expr {
 
 			// we use list here because expression.selects is mutated inside the loop
 			for _, sel := range append([]*Expr{}, expression.Selects()...) {
-				explode := sel.Find(KExplode)
+				explode := FindInScope(sel, KExplode)
 
 				if explode != nil {
+					if unnestMap && explode.Is(KExplode) && tfmIsTypeD(explode.This(), DT_MAP) &&
+						(sel == explode || sel.IsA(KAliases)) {
+						var mapKeyAlias, mapValueAlias any
+						if sel.IsA(KAliases) {
+							aliases := sel.Expressions()
+							if len(aliases) < 2 {
+								panic(&tfmPyError{Type: "IndexError", Msg: "list index out of range"})
+							}
+							mapKeyAlias, mapValueAlias = aliases[0], aliases[1]
+						} else {
+							mapKeyAlias = newName(takenSelectNames, "key")
+							mapValueAlias = newName(takenSelectNames, "value")
+						}
+						mapUnnestSource := newName(takenSourceNames, "_u")
+						mapKeySelect := sel.Replace(tfmAlias(tfmColumn(mapKeyAlias, mapUnnestSource, nil, true), mapKeyAlias, nil, nil, true))
+						expressions := expression.Expressions()
+						at := tfmListIndex(expressions, mapKeySelect)
+						if at >= 0 {
+							valSelect := tfmAlias(tfmColumn(mapValueAlias, mapUnnestSource, nil, true), mapValueAlias, nil, nil, true)
+							inserted := make([]*Expr, 0, len(expressions)+1)
+							inserted = append(inserted, expressions[:at+1]...)
+							inserted = append(inserted, valSelect)
+							inserted = append(inserted, expressions[at+1:]...)
+							expression.Set("expressions", inserted)
+						}
+						unnest := tfmAlias(
+							New(KUnnest, "expressions", []*Expr{explode.This().Copy()}),
+							mapUnnestSource,
+							[]any{mapKeyAlias, mapValueAlias},
+							nil,
+							true,
+						)
+						if expression.ArgB("from_") {
+							tfmJoin(expression, unnest, "CROSS", false)
+						} else {
+							tfmSelectFrom(expression, unnest, false)
+						}
+						continue
+					}
+
 					var posAlias any = ""
 					var explodeAlias any = ""
 					var alias *Expr
@@ -552,7 +636,7 @@ func transformExplodeProjectionToUnnest(indexOffset int) func(*Expr) *Expr {
 						alias = sel.Replace(tfmAlias(sel.This(), "", nil, nil, false))
 					} else {
 						alias = sel.Replace(tfmAlias(sel, "", nil, nil, true))
-						explode = alias.Find(KExplode)
+						explode = FindInScope(alias, KExplode)
 						tfmAssert(explode != nil, "")
 					}
 
@@ -804,7 +888,6 @@ func transformEliminateFullOuterJoin(expression *Expr) *Expr {
 
 		if len(fullOuterJoins) == 1 {
 			expressionCopy := expression.Copy()
-			expression.Set("limit", nil)
 			index, fullOuterJoin := fullOuterJoinIndexes[0], fullOuterJoins[0]
 
 			tables := [2]string{expression.ArgE("from_").AliasOrName(), fullOuterJoin.AliasOrName()}
@@ -833,10 +916,16 @@ func transformEliminateFullOuterJoin(expression *Expr) *Expr {
 			)
 			expressionCopy.ArgL("joins")[index].Set("side", "right")
 			expressionCopy = tfmWhere(expressionCopy, []any{tfmNot(New(KExists, "this", antiJoinClause), true)}, true, true)
-			expressionCopy.Set("with_", nil) // remove CTEs from RIGHT side
-			expression.Set("order", nil)     // remove order by from LEFT side
 
-			return tfmUnion(expression, expressionCopy, false, false)
+			union := tfmUnion(expression, expressionCopy, false, false)
+			for _, arg := range []string{"with_", "order", "limit", "offset"} {
+				if value := expression.Arg(arg); truthy(value) {
+					expression.Set(arg, nil)
+					expressionCopy.Set(arg, nil)
+					union.Set(arg, value)
+				}
+			}
+			return union
 		}
 	}
 
@@ -900,6 +989,7 @@ var tfmEnsureBoolTypes = append([]DType{DT_UNKNOWN}, DataType_NUMERIC_TYPES.Item
 func transformEnsureBools(expression *Expr) *Expr {
 	ensureBool := func(node *Expr) {
 		if node.IsNumber() ||
+			(node.IsA(KCast) && tfmIsTypeD(node, DT_BOOLEAN)) ||
 			(!node.IsA(KSubqueryPredicate) && tfmIsTypeD(node, tfmEnsureBoolTypes...)) ||
 			(node.IsA(KColumn) && node.Type() == nil) {
 			node.Replace(tfmBinop(KNEQ, node, 0, false))
@@ -946,12 +1036,28 @@ func transformUnqualifyColumns(expression *Expr) *Expr {
 	return expression
 }
 
+// transformUnqualifyPivotFields removes qualifiers from a (UN)PIVOT's FOR clause and IN-list.
+func transformUnqualifyPivotFields(expression *Expr) *Expr {
+	if expression.IsA(KPivot) {
+		fields := expression.ArgL("fields")
+		out := make([]*Expr, len(fields))
+		for i, field := range fields {
+			out[i] = transformUnqualifyColumns(field)
+		}
+		expression.Set("fields", out)
+	}
+	return expression
+}
+
 // transformRemoveUniqueConstraints mirrors transforms.remove_unique_constraints.
 func transformRemoveUniqueConstraints(expression *Expr) *Expr {
 	tfmAssert(expression.IsA(KCreate), "")
 	for constraint := range expression.FindAll(KUniqueColumnConstraint) {
-		if constraint.Parent() != nil {
-			constraint.Parent().Pop()
+		parent := constraint.Parent()
+		if parent.IsA(KColumnConstraint, KConstraint) {
+			parent.Pop()
+		} else {
+			constraint.Pop()
 		}
 	}
 
@@ -1280,39 +1386,76 @@ func transformAnyToExists(expression *Expr) *Expr {
 // transformEliminateWindowClause mirrors transforms.eliminate_window_clause: eliminates the `WINDOW`
 // query clause by inling each named window.
 func transformEliminateWindowClause(expression *Expr) *Expr {
+	return transformEliminateWindowClauseOpts(expression, nil)
+}
+
+func transformEliminateWindowClauseOpts(expression *Expr, shouldInline func(use, inherited *Expr) bool) *Expr {
 	windowsArg := expression.Arg("windows")
 	if expression.IsA(KSelect) && windowsArg != nil {
 		windows, _ := windowsArg.([]*Expr)
 
 		expression.Set("windows", nil)
+		definitions := map[string]*Expr{}
 
-		windowExpression := map[string]*Expr{}
-
-		inlineInheritedWindow := func(window *Expr) {
-			inheritedWindow := windowExpression[pyLower(window.Alias())]
-			if inheritedWindow == nil {
-				return
-			}
-
+		inline := func(window *Expr, inherited *Expr) {
 			window.Set("alias", nil)
 			for _, key := range []string{"partition_by", "order", "spec"} {
-				switch arg := inheritedWindow.Arg(key).(type) {
+				switch arg := inherited.Arg(key).(type) {
 				case *Expr:
 					window.Set(key, arg.Copy())
 				case []*Expr:
-					// list.copy() is shallow: the elements are shared (and re-parented).
-					window.Set(key, append([]*Expr{}, arg...))
+					copies := make([]*Expr, len(arg))
+					for i, e := range arg {
+						copies[i] = e.Copy()
+					}
+					window.Set(key, copies)
 				}
 			}
 		}
 
 		for _, window := range windows {
-			inlineInheritedWindow(window)
-			windowExpression[pyLower(window.Name())] = window
+			if inherited := definitions[pyLower(window.Alias())]; inherited != nil {
+				if shouldInline != nil {
+					window = window.Copy()
+				}
+				inline(window, inherited)
+			}
+			definitions[pyLower(window.Name())] = window
 		}
 
+		keep := newStrSet()
+		inlined := newStrSet()
 		for window := range FindAllInScope(expression, KWindow) {
-			inlineInheritedWindow(window)
+			if inherited := definitions[pyLower(window.Alias())]; inherited != nil {
+				if shouldInline == nil || shouldInline(window, inherited) {
+					inlined.Add(pyLower(window.Alias()))
+					inline(window, inherited)
+				} else {
+					keep.Add(pyLower(window.Alias()))
+				}
+			}
+		}
+
+		if shouldInline != nil {
+			var retained []*Expr
+			for i := len(windows) - 1; i >= 0; i-- {
+				w := windows[i]
+				wName := pyLower(w.Name())
+				if inlined.Has(wName) && !keep.Has(wName) {
+					inlined.Add(pyLower(w.Alias()))
+				} else {
+					retained = append(retained, w)
+					keep.Add(pyLower(w.Alias()))
+				}
+			}
+			for i, j := 0, len(retained)-1; i < j; i, j = i+1, j-1 {
+				retained[i], retained[j] = retained[j], retained[i]
+			}
+			if len(retained) > 0 {
+				expression.Set("windows", retained)
+			} else {
+				expression.Set("windows", nil)
+			}
 		}
 	}
 
@@ -1352,30 +1495,38 @@ func transformInheritStructFieldNames(expression *Expr) *Expr {
 		fieldNames = append(fieldNames, fld.This())
 	}
 
-	// Apply field names to subsequent structs that don't have them
-	for _, st := range append([]*Expr{}, expression.Expressions()[1:]...) {
-		if !st.IsA(KStruct) || len(st.Expressions()) != len(fieldNames) {
+	// Apply field names to subsequent structs/tuples that don't have them
+	for _, item := range append([]*Expr{}, expression.Expressions()[1:]...) {
+		if len(item.Expressions()) != len(fieldNames) {
 			continue
 		}
-
-		// Convert unnamed expressions to PropertyEQ with inherited names
-		newExpressions := []*Expr{}
-		for i, expr := range st.Expressions() {
-			if !expr.IsA(KPropertyEQ) {
-				// Create PropertyEQ: field_name := value, preserving the type from the inner expression
-				propertyEQ := New(
-					KPropertyEQ,
-					"this", fieldNames[i].Copy(),
-					"expression", expr,
-				)
-				tfmSetType(propertyEQ, expr.Type())
-				newExpressions = append(newExpressions, propertyEQ)
-			} else {
-				newExpressions = append(newExpressions, expr)
+		if item.IsA(KTuple) {
+			namedFields := make([]*Expr, 0, len(fieldNames))
+			for j, val := range item.Expressions() {
+				propertyEQ := New(KPropertyEQ, "this", fieldNames[j].Copy(), "expression", val)
+				tfmSetType(propertyEQ, val.Type())
+				namedFields = append(namedFields, propertyEQ)
 			}
+			newStruct := New(KStruct, "expressions", namedFields)
+			tfmSetType(newStruct, item.Type())
+			item.Replace(newStruct)
+		} else if item.IsA(KStruct) {
+			namedFields := make([]*Expr, 0, len(fieldNames))
+			for i, expr := range item.Expressions() {
+				if !expr.IsA(KPropertyEQ) {
+					propertyEQ := New(
+						KPropertyEQ,
+						"this", fieldNames[i].Copy(),
+						"expression", expr,
+					)
+					tfmSetType(propertyEQ, expr.Type())
+					namedFields = append(namedFields, propertyEQ)
+				} else {
+					namedFields = append(namedFields, expr)
+				}
+			}
+			item.Set("expressions", namedFields)
 		}
-
-		st.Set("expressions", newExpressions)
 	}
 
 	return expression
@@ -1541,16 +1692,12 @@ func tfmWrap(e *Expr, kind Kind) *Expr {
 
 // tfmBinop mirrors Expr._binop(klass, other, reverse) (eq, neq, >, <=, -, ...).
 func tfmBinop(kind Kind, self *Expr, other any, reverse bool) *Expr {
-	this := self.Copy()
-	o := tfmConvert(other, true)
-	if !this.IsA(kind) && !o.IsA(kind) {
-		this = tfmWrap(this, KBinary)
-		o = tfmWrap(o, KBinary)
-	}
+	left := self.Copy()
+	right := tfmConvert(other, true)
 	if reverse {
-		return New(kind, "this", o, "expression", this)
+		left, right = right, left
 	}
-	return New(kind, "this", this, "expression", o)
+	return exprBinopRaw(kind, left, right)
 }
 
 // tfmCombine mirrors exp._combine(expressions, operator, copy=copy, wrap=wrap).

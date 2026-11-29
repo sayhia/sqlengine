@@ -2,6 +2,7 @@ package sqlengine
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -82,6 +83,7 @@ type Generator struct {
 	escapedQuoteEnd               string
 	escapedByteQuoteEnd           string
 	escapedIdentifierEnd          string
+	identifierEscapedSequences    map[string]string
 	nextNameIndex                 int
 	identifierStart               string
 	identifierEnd                 string
@@ -133,6 +135,9 @@ func (d *Dialect) NewGenerator(opts *GenerateOptions) *Generator {
 	g.escapedQuoteEnd = gs.escapedQuoteEnd
 	g.escapedByteQuoteEnd = gs.escapedByteQuoteEnd
 	g.escapedIdentifierEnd = gs.escapedIdentifierEnd
+	if len(d.S.IDENTIFIER_ESCAPED_SEQUENCES) > 0 {
+		g.identifierEscapedSequences = maps.Clone(d.S.IDENTIFIER_ESCAPED_SEQUENCES)
+	}
 	g.identifierStart = d.S.IDENTIFIER_START
 	g.identifierEnd = d.S.IDENTIFIER_END
 	g.quoteJSONPathKeyUsingBrackets = true
@@ -190,7 +195,13 @@ func (g *Generator) baseGenerate(e *Expr, copy bool) string {
 	}
 	e = g.preprocess(e)
 	g.unsupportedMessages = nil
-	sql := pyStrip(g.sql(e))
+	sql := g.sql(e)
+	// A trailing newline in a raw command can terminate a line comment.
+	if e.IsA(KCommand) {
+		sql = strings.TrimLeftFunc(sql, pyIsSpaceRune)
+	} else {
+		sql = pyStrip(sql)
+	}
 	if g.pretty {
 		sql = strings.ReplaceAll(sql, g.s.SENTINEL_LINE_BREAK, "\n")
 	}
@@ -234,6 +245,16 @@ func (g *Generator) moveCtesToTopLevel(e *Expr) *Expr {
 		}
 	}
 	return e
+}
+
+// warnUnsupportedArg mirrors Generator._warn_unsupported_arg.
+func (g *Generator) warnUnsupportedArg(e *Expr, argName string, diagnostic string) {
+	if truthy(e.Arg(argName)) {
+		if diagnostic == "" {
+			diagnostic = fmt.Sprintf(UNSUPPORTED_TEMPLATE, argName, e.kind.Name(), g.d.ClassName)
+		}
+		g.unsupported(diagnostic)
+	}
 }
 
 // unsupported mirrors Generator.unsupported.
@@ -454,17 +475,17 @@ func (g *Generator) functionFallbackSQL(e *Expr) string {
 			args = append(args, x)
 		}
 	}
-	var name string
-	if g.d.S.PRESERVE_ORIGINAL_NAMES {
-		if n, ok := e.MetaGet("name").(string); ok && n != "" {
-			name = n
-		} else {
-			name = e.kind.SQLName()
+	return g.fn(g.functionName(e), args...)
+}
+
+// functionName mirrors Generator.function_name.
+func (g *Generator) functionName(e *Expr) string {
+	if nameKey := g.d.S.ORIGINAL_NAME_META_KEY; nameKey != "" {
+		if n, ok := e.MetaGet(nameKey).(string); ok && n != "" {
+			return n
 		}
-	} else {
-		name = e.kind.SQLName()
 	}
-	return g.fn(name, args...)
+	return e.kind.SQLName()
 }
 
 // fn mirrors Generator.func(name, *args).
@@ -653,12 +674,21 @@ func (g *Generator) binary(e *Expr, op string) string {
 	var sqls []string
 	stack := []any{e}
 	binaryType := e.kind
+	isIs := binaryType == KIs && (op == "IS" || op == "IS NOT")
+	negate := e.ArgB("negate")
 	for len(stack) > 0 {
 		node := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if n, ok := node.(*Expr); ok && n != nil && n.kind == binaryType {
+		if n, ok := node.(*Expr); ok && n != nil && n.kind == binaryType &&
+			(n == e || (isIs && !n.Expression().IsA(KBoolean)) || n.ArgB("negate") == negate) {
 			if opFunc := n.Arg("operator"); truthy(opFunc) {
 				op = "OPERATOR(" + g.sql(opFunc) + ")"
+			} else if isIs {
+				if n.ArgB("negate") {
+					op = "IS NOT"
+				} else {
+					op = "IS"
+				}
 			}
 			stack = append(stack, n.Arg("expression"))
 			stack = append(stack, " "+g.maybeCommentC(op, nil, n.Comments())+" ")

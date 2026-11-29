@@ -531,7 +531,44 @@ func customizeClickHouseGenerator(d *Dialect) {
 		s.TRANSFORMS[k] = f
 	}
 
+	delete(s.TRANSFORMS, KArrayRemove)
+	delete(s.TRANSFORMS, KAutoRefreshProperty)
+	s.TRANSFORMS[KArraySort] = clickhouseArraySortSQL
+	s.TRANSFORMS[KBitwiseAndAgg] = renameFunc("groupBitAnd")
+	s.TRANSFORMS[KBitwiseOrAgg] = renameFunc("groupBitOr")
+	s.TRANSFORMS[KBitwiseXorAgg] = renameFunc("groupBitXor")
+	s.TRANSFORMS[KDayOfMonth] = renameFunc("toDayOfMonth")
+	s.TRANSFORMS[KDayOfWeekIso] = renameFunc("toDayOfWeek")
+	s.TRANSFORMS[KDayOfYear] = renameFunc("toDayOfYear")
+	s.TRANSFORMS[KIsInf] = renameFunc("isInfinite")
+	s.TRANSFORMS[KJSONExtract] = jsonExtractSegments("JSONExtractRaw", false, "")
+	s.TRANSFORMS[KLogicalAnd] = func(g *Generator, e *Expr) string {
+		return g.fn("minOrNull", exprBinop(KNEQ, e.This(), LiteralInt(0)))
+	}
+	s.TRANSFORMS[KLogicalOr] = func(g *Generator, e *Expr) string {
+		return g.fn("maxOrNull", exprBinop(KNEQ, e.This(), LiteralInt(0)))
+	}
+	s.TRANSFORMS[KSHA] = func(g *Generator, e *Expr) string {
+		return g.fn("LOWER", g.fn("HEX", g.fn("SHA1", e.This())))
+	}
+	s.TRANSFORMS[KSHA2] = func(g *Generator, e *Expr) string {
+		return g.fn("LOWER", g.fn("HEX", sha256SQL(g, e)))
+	}
+	s.TRANSFORMS[KVariancePop] = renameFunc("varPop")
+	s.TRANSFORMS[KWeekOfYear] = renameFunc("toISOWeek")
+	s.TRANSFORMS[KYearOfWeekIso] = renameFunc("toISOYear")
+	s.TRANSFORMS[KLag] = renameFunc("lag")
+	s.TRANSFORMS[KLead] = renameFunc("lead")
+	s.TRANSFORMS[KParseDatetime] = func(g *Generator, e *Expr) string {
+		return g.fn("parseDateTime", e.This(), g.formatTime(e, nil, nil), e.Arg("zone"))
+	}
+
 	// Dialect-only <key>_sql methods
+	s.methods[KAutoRefreshProperty] = clickhouseAutorefreshpropertySQL
+	s.methods[KDayOfWeek] = clickhouseDayofweekSQL
+	s.methods[KArrayRemove] = clickhouseArrayremoveSQL
+	s.methods[KContains] = clickhouseContainsSQL
+	s.methods[KRegexpCount] = clickhouseRegexpcountSQL
 	s.methods[KGroupConcat] = clickhouseGroupconcatSQL
 	s.methods[KRegexpILike] = clickhouseRegexpilikeSQL
 	s.methods[KPartitionId] = clickhousePartitionidSQL
@@ -564,6 +601,8 @@ func customizeClickHouseGenerator(d *Dialect) {
 	s.h.inSQL = clickhouseInSQL
 	s.h.notSQL = clickhouseNotSQL
 	s.h.valuesSQL = clickhouseValuesSQL
+	s.h.dotSQL = clickhouseDotSQL
+	s.h.selectSQL = clickhouseSelectSQL
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -625,12 +664,184 @@ func clickhouseStrtodateSQL(g *Generator, e *Expr) string {
 	return strtodateSQL
 }
 
+func clickhouseArraySortSQL(g *Generator, e *Expr) string {
+	if truthy(e.Arg("expression")) {
+		g.unsupported("ClickHouse's arraySort does not support a comparator.")
+	}
+	asc, hasNF, nf, ok := arraySortOrder(e)
+	if !ok {
+		g.unsupported("arraySort only takes literal orders")
+		return g.fn("arraySort", e.This())
+	}
+	if hasNF && nf {
+		g.unsupported("arraySort and arrayReverseSort put NULLs last")
+	}
+	if asc {
+		return g.fn("arraySort", e.This())
+	}
+	return g.fn("arrayReverseSort", e.This())
+}
+
+func clickhouseDayofweekSQL(g *Generator, e *Expr) string {
+	mode := "3"
+	if e.ArgB("zero_based") {
+		mode = "2"
+	}
+	return g.fn("toDayOfWeek", e.This(), mode)
+}
+
+func clickhouseArrayremoveSQL(g *Generator, e *Expr) string {
+	return removeFromArrayUsingFilterOpts(
+		g,
+		e,
+		func(element, target *Expr) *Expr {
+			return NotExpr(New(KArrayContains, "this", New(KArray, "expressions", []*Expr{target}), "expression", element), false)
+		},
+		false,
+	)
+}
+
+func clickhouseDotSQL(g *Generator, e *Expr) string {
+	depth := 0
+	if d, ok := e.Arg("subcolumn_depth").(int); ok {
+		depth = d
+	}
+	if depth > 0 {
+		root := e
+		var fields []string
+		for root.IsA(KDot) && len(fields) < depth {
+			fields = append(fields, root.Expression().Name())
+			root = root.This()
+		}
+		if len(fields) == depth && !root.IsA(KColumn) {
+			for i, j := 0, len(fields)-1; i < j; i, j = i+1, j-1 {
+				fields[i], fields[j] = fields[j], fields[i]
+			}
+			return g.fn("getSubcolumn", root, LiteralString(strings.Join(fields, ".")))
+		}
+	}
+	return g.baseDotSQL(e)
+}
+
+func clickhouseContainsSQL(g *Generator, e *Expr) string {
+	if e.ArgB("json_scope") {
+		g.unsupported(fmt.Sprintf(UNSUPPORTED_TEMPLATE, "json_scope", e.Kind().Name(), g.d.ClassName))
+	}
+	gt := New(KGT, "this", New(KStrPosition, "this", e.This(), "substr", e.Expression()), "expression", LiteralInt(0))
+	result := ParenExpr(gt, false)
+	result.parent = e.Parent()
+	return g.sql(simplifyParens(result, g.d))
+}
+
+func clickhouseSelectSQL(g *Generator, e *Expr) string {
+	limit := e.ArgE("limit")
+	if limit.IsA(KFetch) && !e.ArgB("order") {
+		count := limit.ArgE("count")
+		if count == nil {
+			count = LiteralInt(1)
+		}
+		e.Set("limit", New(KLimit, "expression", count))
+	}
+	return g.baseSelectSQL(e)
+}
+
+func clickhouseRegexpcountSQL(g *Generator, e *Expr) string {
+	var this any = e.This()
+	var pattern any = e.Expression()
+	position := e.Arg("position")
+	parameters := e.ArgE("parameters")
+
+	if truthy(position) {
+		this = g.fn("substringUTF8", this, position)
+	}
+
+	if parameters != nil {
+		flags := ""
+		hasUnsupported := !parameters.IsString()
+		if parameters.IsString() {
+			flags = parameters.Name()
+			for i := 0; i < len(flags); i++ {
+				switch flags[i] {
+				case 'c', 'i', 'm', 's':
+				default:
+					hasUnsupported = true
+				}
+			}
+		}
+		if hasUnsupported {
+			g.unsupported("Only literal 'c', 'i', 'm' and 's' regexp flags are supported")
+		}
+		if strings.LastIndexByte(flags, 'c') > strings.LastIndexByte(flags, 'i') {
+			flags = strings.ReplaceAll(flags, "i", "")
+		}
+		var kept strings.Builder
+		for i := 0; i < len(flags); i++ {
+			switch flags[i] {
+			case 'i', 'm', 's':
+				kept.WriteByte(flags[i])
+			}
+		}
+		if kept.Len() > 0 {
+			pattern = g.fn("CONCAT", LiteralString("(?"+kept.String()+")"), pattern)
+		}
+	}
+
+	return g.fn("countMatches", this, pattern)
+}
+
+func clickhouseRefreshIntervalSQL(g *Generator, e *Expr) string {
+	if e.IsA(KAdd) {
+		return clickhouseRefreshIntervalSQL(g, e.This()) + " " + clickhouseRefreshIntervalSQL(g, e.Expression())
+	}
+	if !e.IsA(KInterval) {
+		panic(&ValueError{Msg: fmt.Sprintf("Expected Interval, got %s", e.Kind().Name())})
+	}
+	return g.sql(e)
+}
+
+func clickhouseAutorefreshpropertySQL(g *Generator, e *Expr) string {
+	cadence := g.sqlKey(e, "cadence")
+	interval := e.This()
+	schedule := ""
+	if cadence != "" && interval != nil {
+		schedule = " " + cadence + " " + clickhouseRefreshIntervalSQL(g, interval)
+	}
+	offsetSQL := ""
+	if offset := e.ArgE("offset"); offset != nil {
+		offsetSQL = " OFFSET " + clickhouseRefreshIntervalSQL(g, offset)
+	}
+	randomizeSQL := ""
+	if randomize := e.ArgE("randomize"); randomize != nil {
+		randomizeSQL = " RANDOMIZE FOR " + clickhouseRefreshIntervalSQL(g, randomize)
+	}
+	dependenciesSQL := ""
+	if deps := g.expressions(e, exprsOpts{flat: true}); deps != "" {
+		dependenciesSQL = " DEPENDS ON " + deps
+	}
+	settingsSQL := ""
+	if settings := g.sqlKey(e, "settings"); settings != "" {
+		settingsSQL = " " + settings
+	}
+	appendSQL := ""
+	if e.ArgB("append") {
+		appendSQL = " APPEND"
+	}
+	return "REFRESH" + schedule + offsetSQL + randomizeSQL + dependenciesSQL + settingsSQL + appendSQL
+}
+
 // clickhouseCastSQL mirrors cast_sql.
 func clickhouseCastSQL(g *Generator, e *Expr, safePrefix string) string {
 	this := e.This()
 
 	if this.IsA(KStrToDate) && e.ArgE("to").Equal(NewDataType(DT_DATETIME)) {
 		return g.sql(this)
+	}
+
+	this = this.Unnest()
+	if this.IsA(KJSONExtract) &&
+		this.ArgB("requires_json") &&
+		dhIsType(e.ArgE("to"), DataType_TEXT_TYPES.Items()...) {
+		return g.fn("JSONExtract", this, LiteralString("Nullable(String)"))
 	}
 
 	return g.baseCastSQL(e, safePrefix)
@@ -684,6 +895,10 @@ func clickhouseAnyToHas(g *Generator, e *Expr, def func(g *Generator, e *Expr) s
 		arr = e.Expression()
 		this = e.This()
 	} else {
+		return def(g, e)
+	}
+
+	if arr.This().IsA(KQuery) {
 		return def(g, e)
 	}
 
@@ -816,7 +1031,9 @@ func clickhouseCreateSQL(g *Generator, e *Expr) string {
 		commentProp = e.Find(KSchemaCommentProperty)
 		if commentProp != nil {
 			commentProp.Pop()
-			query.Replace(ParenExpr(query, true))
+			if !query.IsA(KSubquery) {
+				query.Replace(ParenExpr(query, true))
+			}
 		}
 	}
 
@@ -939,12 +1156,27 @@ func clickhouseValuesSQL(g *Generator, e *Expr, valuesAsTable bool) string {
 		valuesAsTable = true
 	}
 
+	// An unparenthesized VALUES in FROM is the values() table function, which takes a single
+	// argument list, so a multi-row VALUES relation must be parenthesized to parse
+	if valuesAsTable &&
+		len(e.Expressions()) > 1 &&
+		(alias != nil || e.Parent().IsA(KFrom, KJoin, KTable)) {
+		values := "(VALUES" + g.seg("") + g.expressions(e, exprsOpts{}) + ")"
+		values = g.queryModifiers(e, values)
+		pivots := g.expressions(e, exprsOpts{key: "pivots", sep: strp2(""), flat: true})
+		aliasSQL := g.sql(alias)
+		if aliasSQL != "" {
+			return values + " AS " + aliasSQL + pivots
+		}
+		return values + pivots
+	}
+
 	return g.baseValuesSQL(e, valuesAsTable)
 }
 
 // clickhouseTimestamptruncSQL mirrors timestamptrunc_sql.
 func clickhouseTimestamptruncSQL(g *Generator, e *Expr) string {
-	unit := unitToStr(e, "DAY")
+	unit := weekstartUnitToStr(g, e, "DAY", false)
 	// https://clickhouse.com/docs/whats-new/changelog/2023#improvement
 	v := g.d.Version
 	if (v[0] < 23 || (v[0] == 23 && v[1] < 12)) && unit != nil && unit.IsString() {

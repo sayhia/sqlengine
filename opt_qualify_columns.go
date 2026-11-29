@@ -403,13 +403,7 @@ func qcCoalesce(args []*Expr) *Expr {
 
 // qcEQ mirrors this.eq(other) (Expr._binop(EQ, other)).
 func qcEQ(this, other *Expr) *Expr {
-	this = this.Copy()
-	other = other.Copy()
-	if !this.IsA(KEQ) && !other.IsA(KEQ) {
-		this = wrapIfKind(this, KBinary)
-		other = wrapIfKind(other, KBinary)
-	}
-	return New(KEQ, "this", this, "expression", other)
+	return exprBinop(KEQ, this, other)
 }
 
 type qcAliasRef struct {

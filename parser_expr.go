@@ -87,7 +87,7 @@ func (p *Parser) parseDisjunction() *Expr {
 }
 
 // _parse_conjunction (parser.py L5865).
-func (p *Parser) parseConjunction() *Expr {
+func (p *Parser) baseParseConjunction() *Expr {
 	this := p.parseEquality()
 	for chunkDMatchKey(p, p.s.CONJUNCTION) {
 		comments := p.prevComments
@@ -97,35 +97,125 @@ func (p *Parser) parseConjunction() *Expr {
 	return this
 }
 
+const (
+	isPredicatePrecHigh       = "1"
+	isPredicatePrecComparison = "2"
+	isPredicatePrecEquality   = "3"
+	isPredicatePrecLow        = "4"
+)
+
+func kindInTokenKindMap(m map[TokenType]Kind, e *Expr) bool {
+	if e == nil {
+		return false
+	}
+	ek := e.Kind()
+	for _, v := range m {
+		if v == ek {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Parser) buildPredicate(klass Kind, this, expression *Expr, comments []string, negate bool) *Expr {
+	if klass == KIs || klass == KNullSafeEQ || klass == KNullSafeNEQ {
+		if this.IsA(KConnector, KNot, KNullSafeNEQ) ||
+			kindInTokenKindMap(p.s.EQUALITY, this) ||
+			kindInTokenKindMap(p.s.COMPARISON, this) ||
+			(klass != KIs && this.IsA(KIs)) {
+			this = New(KParen, "this", this)
+		}
+		if expression.IsA(KPredicate, KConnector, KNot, KEscape) {
+			expression = New(KParen, "this", expression)
+		}
+	} else {
+		innerThis := this
+		if this.IsA(KNot) {
+			innerThis = this.This()
+		}
+		if innerThis.IsA(KIs, KNullSafeEQ, KNullSafeNEQ) {
+			this = New(KParen, "this", this)
+		}
+		innerExpr := expression
+		if expression.IsA(KNot) {
+			innerExpr = expression.This()
+		}
+		if innerExpr.IsA(KIs, KNullSafeEQ, KNullSafeNEQ) {
+			expression = New(KParen, "this", expression)
+		}
+	}
+
+	predicate := New(klass, "this", this, "expression", expression)
+	if negate {
+		predicate.Set("negate", true)
+	}
+	return p.expressionC(predicate, comments)
+}
+
 // _parse_equality (parser.py L5877).
 func (p *Parser) parseEquality() *Expr {
+	return p.parseEqualityOpts(true)
+}
+
+func (p *Parser) parseEqualityOpts(parseIs bool) *Expr {
 	this := p.parseComparison()
-	for chunkDMatchKey(p, p.s.EQUALITY) {
-		comments := p.prevComments
-		kind := p.s.EQUALITY[p.prev.Type]
-		this = p.expressionC(New(kind, "this", this, "expression", p.parseComparison()), comments)
+	for {
+		if chunkDMatchKey(p, p.s.EQUALITY) {
+			comments := p.prevComments
+			kind := p.s.EQUALITY[p.prev.Type]
+			this = p.buildPredicate(kind, this, p.parseComparison(), comments, false)
+		} else if parseIs && p.isPredicateAhead() {
+			index := p.index
+			// A postfix predicate can itself be an operand, e.g. x IS NULL = FALSE.
+			this = p.parseComparisonOpts(p.parseRangeOpts(this, true))
+			if p.index == index {
+				break
+			}
+		} else {
+			break
+		}
 	}
 	return this
 }
 
 // _parse_comparison (parser.py L5889).
 func (p *Parser) parseComparison() *Expr {
-	this := p.parseRange(nil)
+	return p.parseComparisonOpts(nil)
+}
+
+func (p *Parser) parseComparisonOpts(this *Expr) *Expr {
+	if this == nil {
+		this = p.parseRange(nil)
+	}
 	for chunkDMatchKey(p, p.s.COMPARISON) {
 		comments := p.prevComments
 		kind := p.s.COMPARISON[p.prev.Type]
-		this = p.expressionC(New(kind, "this", this, "expression", p.parseRange(nil)), comments)
+		this = p.buildPredicate(kind, this, p.parseRange(nil), comments, false)
 	}
 	return this
 }
 
+func (p *Parser) isPredicateAhead() bool {
+	if p.s.IS_PREDICATE_PRECEDENCE == isPredicatePrecHigh || !p.s.IS_PREDICATE_TOKENS.Has(p.curr.Type) {
+		return false
+	}
+	return p.curr.Type != TK_NOT || p.next.Type == TK_NULL
+}
+
 // _parse_range (parser.py L5899).
 func (p *Parser) parseRange(this *Expr) *Expr {
+	return p.parseRangeOpts(this, false)
+}
+
+func (p *Parser) baseParseRangeOpts(this *Expr, parseIs bool) *Expr {
 	if this == nil {
 		this = p.parseBitwise()
 	}
 
 	for {
+		if !parseIs && p.isPredicateAhead() {
+			break
+		}
 		negate := p.match(TK_NOT)
 		if chunkDMatchKey(p, p.s.RANGE_PARSERS) {
 			expression := p.s.RANGE_PARSERS[p.prev.Type](p, this)
@@ -135,12 +225,16 @@ func (p *Parser) parseRange(this *Expr) *Expr {
 
 			this = expression
 		} else if p.match(TK_ISNULL) || (negate && p.match(TK_NULL)) {
-			this = p.expression(New(KIs, "this", this, "expression", Null()))
+			this = p.buildPredicate(KIs, this, Null(), nil, false)
 		} else if p.match(TK_NOTNULL) {
 			// Postgres supports ISNULL and NOTNULL for conditions.
 			// https://blog.andreiavram.ro/postgresql-null-composite-type/
-			this = p.expression(New(KIs, "this", this, "expression", Null()))
-			this = p.expression(New(KNot, "this", this))
+			if p.d.S.NORMALIZE_NOT_NULL {
+				this = p.buildPredicate(KIs, this, Null(), nil, false)
+				this = p.expression(New(KNot, "this", this))
+			} else {
+				this = p.buildPredicate(KIs, this, Null(), nil, true)
+			}
 		} else {
 			if negate {
 				p.retreat(p.index - 1)
@@ -150,11 +244,11 @@ func (p *Parser) parseRange(this *Expr) *Expr {
 
 		if negate {
 			this = p.negateRange(this)
-			if p.curr.ok() {
-				_, isRange := p.s.RANGE_PARSERS[p.curr.Type]
-				if p.curr.Type == TK_NOT || isRange {
-					this = p.expression(New(KParen, "this", this))
-				}
+		}
+		if (negate || (this.IsA(KNot) && this.This().IsA(KIs))) && p.curr.ok() {
+			_, isRange := p.s.RANGE_PARSERS[p.curr.Type]
+			if p.curr.Type == TK_NOT || isRange {
+				this = p.expression(New(KParen, "this", this))
 			}
 		}
 	}
@@ -181,7 +275,7 @@ func (p *Parser) baseNegateRange(this *Expr) *Expr {
 }
 
 // _parse_is (parser.py L5943).
-func (p *Parser) parseIs(this *Expr) *Expr {
+func (p *Parser) baseParseIs(this *Expr) *Expr {
 	index := p.index - 1
 	negate := p.match(TK_NOT)
 
@@ -190,7 +284,7 @@ func (p *Parser) parseIs(this *Expr) *Expr {
 		if negate {
 			klass = KNullSafeEQ
 		}
-		return p.expression(New(klass, "this", this, "expression", p.parseBitwise()))
+		return p.buildPredicate(klass, this, p.parseIsRHS(true), nil, false)
 	}
 
 	var expression *Expr
@@ -211,21 +305,38 @@ func (p *Parser) parseIs(this *Expr) *Expr {
 		p.matchTextSeq("KEYS")
 		expression = p.expression(New(KJSON, "this", kind, "with_", with, "unique", unique))
 	} else {
-		expression = p.parseNull()
-		if expression == nil {
-			expression = p.parseBitwise()
-		}
+		expression = p.parseIsRHS(false)
 		if expression == nil {
 			p.retreat(index)
 			return nil
 		}
 	}
 
-	this = p.expression(New(KIs, "this", this, "expression", expression))
-	if negate {
-		this = p.expression(New(KNot, "this", this))
+	if negate && expression.IsA(KNull) && !p.d.S.NORMALIZE_NOT_NULL {
+		this = p.buildPredicate(KIs, this, expression, nil, true)
+	} else {
+		this = p.buildPredicate(KIs, this, expression, nil, false)
+		if negate {
+			this = p.expression(New(KNot, "this", this))
+		}
 	}
 	return p.parseColumnOps(this)
+}
+
+func (p *Parser) baseParseIsRHS(distinct bool) *Expr {
+	if distinct {
+		switch p.s.IS_PREDICATE_PRECEDENCE {
+		case isPredicatePrecLow:
+			return p.parseEqualityOpts(false)
+		case isPredicatePrecEquality:
+			return p.parseComparison()
+		case isPredicatePrecComparison:
+			return p.parseRange(nil)
+		default:
+			return p.parseBitwise()
+		}
+	}
+	return exprOr(p.parseNull(), p.parseBitwise)
 }
 
 // _parse_in (parser.py L5976).
@@ -258,6 +369,11 @@ func (p *Parser) parseIn(this *Expr, alias bool) *Expr {
 
 // _parse_between (parser.py L6000).
 func (p *Parser) parseBetween(this *Expr) *Expr {
+	// Preserve grouping when BETWEEN is rewritten into comparisons.
+	if this.IsA(KIs, KNullSafeEQ, KNullSafeNEQ) {
+		this = New(KParen, "this", this)
+	}
+
 	var symmetric any
 	if p.matchTextSeq("SYMMETRIC") {
 		symmetric = true
@@ -286,9 +402,14 @@ func (p *Parser) parseEscape(this *Expr) *Expr {
 
 // _parse_interval_span (parser.py L6020).
 func (p *Parser) parseIntervalSpan(this *Expr) *Expr {
+	return p.parseIntervalSpanOpts(this, true)
+}
+
+func (p *Parser) parseIntervalSpanOpts(this *Expr, parseFunctionUnit bool) *Expr {
 	// handle day-time format interval span with omitted units:
 	//   INTERVAL '<number days> hh[:][mm[:ss[.ff]]]' <maybe `unit TO unit`>
 	intervalSpanUnitsOmitted := false
+	fractionInString := false
 	if this != nil && this.IsString() && p.s.SUPPORTS_OMITTED_INTERVAL_SPAN_UNIT &&
 		chunkDIntervalDayTimeRE.MatchString(this.Name()) {
 		index := p.index
@@ -305,10 +426,14 @@ func (p *Parser) parseIntervalSpan(this *Expr) *Expr {
 		p.retreat(index)
 	}
 
+	unitIndex := p.index
 	var unit *Expr
 	if !intervalSpanUnitsOmitted {
-		unit = p.parseFunction(nil, false, true, false)
-		if unit == nil && (p.curr.Type == TK_VAR || p.d.S.VALID_INTERVAL_UNITS.Has(upperText(p.curr))) {
+		isUnit := p.curr.ok() && (p.curr.Type == TK_VAR || p.d.S.VALID_INTERVAL_UNITS.Has(upperText(p.curr)))
+		if parseFunctionUnit && isUnit {
+			unit = p.parseFunction(nil, false, true, false)
+		}
+		if unit == nil && isUnit {
 			unit = p.parseVar(true, nil, true)
 		}
 	}
@@ -316,18 +441,24 @@ func (p *Parser) parseIntervalSpan(this *Expr) *Expr {
 	// Most dialects support, e.g., the form INTERVAL '5' day, thus we try to parse
 	// each INTERVAL expression into this canonical form so it's easy to transpile
 	if this != nil && this.IsNumber() {
-		this = LiteralString(chunkDPyNumberStr(this))
+		v, isInt := this.toPyNumber()
+		if v == nil && !isInt {
+			p.raiseError("Invalid numeric interval literal: '"+this.Name()+"'", nil)
+		} else {
+			this = LiteralString(chunkDPyNumberStr(this))
+		}
 	} else if this != nil && this.IsString() {
 		parts := chunkDIntervalStringRE.FindAllStringSubmatch(this.Name(), -1)
 		if len(parts) > 0 && unit != nil {
 			// Unconsume the eagerly-parsed unit, since the real unit was part of the string
 			unit = nil
-			p.retreat(p.index - 1)
+			p.retreat(unitIndex)
 		}
 
 		if len(parts) == 1 {
 			this = LiteralString(parts[0][1])
 			unit = p.expression(New(KVar, "this", pyUpper(parts[0][2])))
+			fractionInString = strings.Contains(parts[0][1], ".")
 		}
 	}
 
@@ -339,11 +470,19 @@ func (p *Parser) parseIntervalSpan(this *Expr) *Expr {
 		unit = p.expression(New(KIntervalSpan, "this", unit, "expression", expression))
 	}
 
-	return p.expression(New(KInterval, "this", this, "unit", unit))
+	var fis any
+	if fractionInString {
+		fis = true
+	}
+	return p.expression(New(KInterval, "this", this, "unit", unit, "fraction_in_string", fis))
 }
 
 // _parse_interval (parser.py L6078).
 func (p *Parser) parseInterval(requireInterval bool) *Expr {
+	return p.parseIntervalOpts(requireInterval, true)
+}
+
+func (p *Parser) parseIntervalOpts(requireInterval, parseFunctionUnit bool) *Expr {
 	index := p.index
 
 	if !p.match(TK_INTERVAL) && requireInterval {
@@ -366,14 +505,19 @@ func (p *Parser) parseInterval(requireInterval bool) *Expr {
 		return nil
 	}
 
-	interval := p.parseIntervalSpan(this)
+	interval := p.parseIntervalSpanOpts(this, parseFunctionUnit)
 
 	index = p.index
-	p.match(TK_PLUS)
+	if p.s.SUPPORTS_MULTI_PART_INTERVAL_ADD {
+		p.match(TK_PLUS)
+	}
 
 	// Convert INTERVAL 'val_1' unit_1 [+] ... [+] 'val_n' unit_n into a sum of intervals
-	if p.matchAnyNoAdvance(TK_STRING, TK_NUMBER) {
-		return p.expression(New(KAdd, "this", interval, "expression", p.parseInterval(false)))
+	if p.matchAnyNoAdvance(TK_STRING, TK_NUMBER) &&
+		p.next.ok() &&
+		!p.s.TEXT_MATCH_EXCLUDED_TOKENS.Has(p.next.Type) &&
+		p.d.S.VALID_INTERVAL_UNITS.Has(upperText(p.next)) {
+		return p.expression(New(KAdd, "this", interval, "expression", p.parseIntervalOpts(false, parseFunctionUnit)))
 	}
 
 	p.retreat(index)
@@ -381,7 +525,7 @@ func (p *Parser) parseInterval(requireInterval bool) *Expr {
 }
 
 // _parse_bitwise (parser.py L6111).
-func (p *Parser) parseBitwise() *Expr {
+func (p *Parser) baseParseBitwise() *Expr {
 	this := p.parseTerm()
 
 	for {
@@ -401,6 +545,9 @@ func (p *Parser) parseBitwise() *Expr {
 			this = p.expression(New(KBitwiseLeftShift, "this", this, "expression", p.parseTerm()))
 		} else if p.matchPair(TK_GT, TK_GT) {
 			this = p.expression(New(KBitwiseRightShift, "this", this, "expression", p.parseTerm()))
+		} else if len(p.s.JSON_OPERATORS) > 0 && chunkDMatchKey(p, p.s.JSON_OPERATORS) {
+			op := p.s.JSON_OPERATORS[p.prev.Type]
+			this = op(p, this, p.parseTerm())
 		} else {
 			break
 		}
@@ -409,50 +556,69 @@ func (p *Parser) parseBitwise() *Expr {
 	return this
 }
 
+func (p *Parser) normalizeCollate(collate *Expr) {
+	expr := collate.Expression()
+	if expr.IsA(KColumn) && len(expr.Parts()) == 1 {
+		ident := expr.This()
+		if ident.IsA(KIdentifier) {
+			if ident.ArgB("quoted") {
+				collate.Set("expression", ident)
+			} else {
+				collate.Set("expression", VarExpr(ident.Name()))
+			}
+		}
+	}
+}
+
 // _parse_term (parser.py L6144).
 func (p *Parser) parseTerm() *Expr {
-	this := p.parseFactor()
+	return p.parseTermOpts(true)
+}
+
+func (p *Parser) parseTermOpts(parseMod bool) *Expr {
+	this := p.parseFactorOpts(parseMod)
 
 	for chunkDMatchKey(p, p.s.TERM) {
 		klass := p.s.TERM[p.prev.Type]
 		comments := p.prevComments
-		expression := p.parseFactor()
+		expression := p.parseFactorOpts(parseMod)
 
 		this = p.expressionC(New(klass, "this", this, "expression", expression), comments)
 
 		if this.IsA(KCollate) {
-			expr := this.Expression()
-
-			// Preserve collations such as pg_catalog."default" (Postgres) as columns, otherwise
-			// fallback to Identifier / Var
-			if expr.IsA(KColumn) && len(expr.Parts()) == 1 {
-				ident := expr.This()
-				if ident.IsA(KIdentifier) {
-					if ident.ArgB("quoted") {
-						this.Set("expression", ident)
-					} else {
-						this.Set("expression", VarExpr(ident.Name()))
-					}
-				}
-			}
+			p.normalizeCollate(this)
 		}
 	}
 
 	return this
 }
 
+func (p *Parser) baseParseFactorOperand() *Expr {
+	if len(p.s.EXPONENT) > 0 {
+		return p.parseExponent()
+	}
+	return p.parseUnary()
+}
+
 // _parse_factor (parser.py L6166).
 func (p *Parser) parseFactor() *Expr {
-	parseMethod := p.parseUnary
-	if len(p.s.EXPONENT) > 0 {
-		parseMethod = p.parseExponent
-	}
-	this := p.parseAtTimeZone(parseMethod())
+	return p.parseFactorOpts(true)
+}
 
-	for chunkDMatchKey(p, p.s.FACTOR) {
+func (p *Parser) parseFactorOpts(parseMod bool) *Expr {
+	this := p.parseAtTimeZone(p.parseFactorOperand())
+
+	for {
+		if _, ok := p.s.FACTOR[p.curr.Type]; !ok || p.curr.Type == TK_SENTINEL {
+			break
+		}
+		if !parseMod && p.curr.Type == TK_MOD {
+			break
+		}
+		p.advance(1)
 		klass := p.s.FACTOR[p.prev.Type]
 		comments := p.prevComments
-		expression := parseMethod()
+		expression := p.parseFactorOperand()
 
 		if expression == nil && klass == KIntDiv && chunkDIsAlpha(p.prev.Text) {
 			p.retreat(p.index - 1)
@@ -463,6 +629,8 @@ func (p *Parser) parseFactor() *Expr {
 
 		if this.IsA(KDiv) {
 			this.Set("typed", p.d.S.TYPED_DIVISION)
+			this.Set("safe", p.d.S.SAFE_DIVISION)
+		} else if this.IsA(KMod) {
 			this.Set("safe", p.d.S.SAFE_DIVISION)
 		}
 	}
@@ -535,14 +703,16 @@ func (p *Parser) baseParseType(parseInterval bool, fallbackToIdentifier bool) *E
 			literal := this.Name()
 			this = p.parseColumnOps(this)
 
-			if parser, ok := p.s.TYPE_LITERAL_PARSERS[dataType.DTypeOf()]; ok && parser != nil {
-				return parser(p, this, dataType)
+			if p.s.ZONE_AWARE_TIMESTAMP_CONSTRUCTOR && chunkDTimeZoneRE.MatchString(literal) {
+				if chunkDIsType(dataType, DT_TIMESTAMP) {
+					dataType = NewDataType(DT_TIMESTAMPTZ)
+				} else if chunkDIsType(dataType, DT_TIME) {
+					dataType = NewDataType(DT_TIMETZ)
+				}
 			}
 
-			if p.s.ZONE_AWARE_TIMESTAMP_CONSTRUCTOR &&
-				chunkDIsType(dataType, DT_TIMESTAMP) &&
-				chunkDTimeZoneRE.MatchString(literal) {
-				dataType = NewDataType(DT_TIMESTAMPTZ)
+			if parser, ok := p.s.TYPE_LITERAL_PARSERS[dataType.DTypeOf()]; ok && parser != nil {
+				return parser(p, this, dataType)
 			}
 
 			return p.expression(New(KCast, "this", this, "to", dataType))
@@ -621,28 +791,32 @@ func (p *Parser) baseParseTypes(checkFunc bool, schema bool, allowIdentifiers bo
 			identifier = p.parseIdVar(false, tsPtr(newTokenSet(TK_VAR)))
 		}
 		if identifier.IsA(KIdentifier) {
-			tokens, err := p.d.Tokenize(identifier.Name())
-			if err != nil {
-				if _, ok := err.(*TokenError); !ok {
-					panic(err)
-				}
-				tokens = nil
-			}
-
-			isTypeToken := false
-			if len(tokens) > 0 {
-				typeToken = tokens[0].Type
-				isTypeToken = p.s.TYPE_TOKENS.Has(typeToken)
-			}
-			if isTypeToken {
-				if len(tokens) > 1 {
-					return chunkDDataTypeFromStr(identifier.Name(), p.d, false)
-				}
-			} else if p.d.S.SUPPORTS_USER_DEFINED_TYPES {
-				this = p.parseUserDefinedType(identifier)
+			if identifier.ArgB("quoted") && p.s.QUOTED_TYPES_TO_PRESERVE.Has(identifier.Name()) {
+				this = DataTypeBuild(identifier, nil, true, true)
 			} else {
-				p.retreat(p.index - 1)
-				return nil
+				tokens, err := p.d.Tokenize(identifier.Name())
+				if err != nil {
+					if _, ok := err.(*TokenError); !ok {
+						panic(err)
+					}
+					tokens = nil
+				}
+
+				isTypeToken := false
+				if len(tokens) > 0 {
+					typeToken = tokens[0].Type
+					isTypeToken = p.s.TYPE_TOKENS.Has(typeToken)
+				}
+				if isTypeToken {
+					if len(tokens) > 1 {
+						return chunkDDataTypeFromStr(identifier.Name(), p.d, false)
+					}
+				} else if p.d.S.SUPPORTS_USER_DEFINED_TYPES {
+					this = p.parseUserDefinedType(identifier)
+				} else {
+					p.retreat(p.index - 1)
+					return nil
+				}
 			}
 		} else {
 			return nil
@@ -705,6 +879,14 @@ func (p *Parser) baseParseTypes(checkFunc bool, schema bool, allowIdentifiers bo
 			}
 		} else if p.s.ENUM_TYPE_TOKENS.Has(typeToken) {
 			expressions = p.parseCSV(p.parseEquality, TK_COMMA)
+		} else if typeToken == TK_REF {
+			// REF(schema.customer) names a target; REF(1) can still be a function call.
+			target := p.tryParseExpr(func() *Expr { return p.parseTableParts(true, false, false, false) }, false)
+			if target == nil {
+				p.retreat(index)
+				return nil
+			}
+			expressions = []*Expr{target}
 		} else if typeToken == TK_JSON {
 			// ClickHouse JSON type supports arguments: JSON(col Type, SKIP col, param=value)
 			// https://clickhouse.com/docs/sql-reference/data-types/newjson
@@ -789,6 +971,9 @@ func (p *Parser) baseParseTypes(checkFunc bool, schema bool, allowIdentifiers bo
 			this = New(KDataType, "this", DT_TIMESTAMPLTZ, "expressions", exprsArg())
 		} else if p.matchTextSeq("WITHOUT", "TIME", "ZONE") {
 			maybeFunc = false
+			if typeToken == TK_TIMESTAMPTZ {
+				typeToken = TK_TIMESTAMPNTZ
+			}
 		}
 	} else if typeToken == TK_INTERVAL {
 		if p.d.S.VALID_INTERVAL_UNITS.Has(upperText(p.curr)) {
@@ -991,7 +1176,11 @@ func (p *Parser) parseAtTimeZone(this *Expr) *Expr {
 	if !p.matchTextSeq("AT", "TIME", "ZONE") {
 		return this
 	}
-	return p.parseAtTimeZone(p.expression(New(KAtTimeZone, "this", this, "zone", p.parseUnary())))
+	atTimeZone := p.expression(New(KAtTimeZone, "this", this, "zone", p.parseUnary()))
+	if p.s.AT_TIME_ZONE_READS_SESSION_ZONE {
+		atTimeZone.Set("session_zone", true)
+	}
+	return p.parseAtTimeZone(atTimeZone)
 }
 
 // ---------------------------------------------------------------------------

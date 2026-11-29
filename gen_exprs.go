@@ -15,8 +15,12 @@ func (g *Generator) checkSQL(expression *Expr) string {
 	return "CHECK (" + this + ")"
 }
 
-// foreignkey_sql (generator.py L3705).
+// foreignkey_sql (generator.py L4076).
 func (g *Generator) foreignkeySQL(expression *Expr) string {
+	this := g.sqlKey(expression, "this")
+	if this != "" {
+		this = " " + this
+	}
 	expressions := g.expressions(expression, exprsOpts{flat: true})
 	if expressions != "" {
 		expressions = " (" + expressions + ")"
@@ -37,7 +41,7 @@ func (g *Generator) foreignkeySQL(expression *Expr) string {
 	if options != "" {
 		options = " " + options
 	}
-	return "FOREIGN KEY" + expressions + reference + del + update + options
+	return "FOREIGN KEY" + this + expressions + reference + del + update + options
 }
 
 // primarykey_sql (generator.py L3718).
@@ -93,18 +97,19 @@ func (g *Generator) jsonkeyvalueSQL(expression *Expr) string {
 	return g.sqlKey(expression, "this") + g.s.JSON_KEY_VALUE_PAIR_SEP + " " + g.sqlKey(expression, "expression")
 }
 
-// jsonpath_sql (generator.py L3754).
+// jsonpath_sql (generator.py L4126).
 func (g *Generator) baseJsonpathSQL(expression *Expr) string {
 	path := strings.TrimLeft(g.expressions(expression, exprsOpts{sep: strp2(""), flat: true}), ".")
 
 	if g.s.QUOTE_JSON_PATH {
+		path = g.escapeStr(path, true, "", "", false)
 		path = g.d.S.QUOTE_START + path + g.d.S.QUOTE_END
 	}
 
 	return path
 }
 
-// json_path_part (generator.py L3762). expression is an int, a string or a JSONPathPart *Expr.
+// json_path_part (generator.py L4137). expression is an int, a string or a JSONPathPart *Expr.
 func (g *Generator) jsonPathPart(expression any) string {
 	switch x := expression.(type) {
 	case *Expr:
@@ -130,8 +135,8 @@ func (g *Generator) jsonPathPart(expression any) string {
 	s, _ := expression.(string)
 	var escaped string
 	if g.quoteJSONPathKeyUsingBrackets && g.s.JSON_PATH_SINGLE_QUOTE_ESCAPE {
-		// sqlglot computes an escaped value and then discards it (uses the raw key).
-		escaped = "\\'" + s + "\\'"
+		escaped = strings.ReplaceAll(s, "'", "\\'")
+		escaped = "'" + escaped + "'"
 	} else {
 		escaped = strings.ReplaceAll(s, `"`, `\"`)
 		escaped = `"` + escaped + `"`
@@ -140,18 +145,50 @@ func (g *Generator) jsonPathPart(expression any) string {
 	return escaped
 }
 
+// format_sql (generator.py L4156).
+func (g *Generator) baseFormatSQL(expression *Expr) string {
+	this := expression.This()
+	if expression.ArgB("is_fmt") &&
+		this != nil && this.IsString() &&
+		len(expression.Expressions()) == 0 &&
+		!strings.ContainsAny(expression.Name(), "{}") {
+		return g.sql(this)
+	}
+
+	g.warnUnsupportedArg(expression, "is_fmt", "")
+	return g.functionFallbackSQL(expression)
+}
+
 // formatjson_sql (generator.py L3783).
 func (g *Generator) formatjsonSQL(expression *Expr) string {
 	return g.sqlKey(expression, "this") + " FORMAT JSON"
 }
 
-// formatphrase_sql (generator.py L3786).
+// formatphrase_sql (generator.py L4175).
 func (g *Generator) formatphraseSQL(expression *Expr) string {
 	// Output the Teradata column FORMAT override.
 	// https://docs.teradata.com/r/Enterprise_IntelliFlex_VMware/SQL-Data-Types-and-Literals/Data-Type-Formats-and-Format-Phrases/FORMAT
 	this := g.sqlKey(expression, "this")
-	fmt := g.sqlKey(expression, "format")
-	return this + " (FORMAT " + fmt + ")"
+	fmtStr := g.sqlKey(expression, "format")
+	return this + " (FORMAT " + fmtStr + ")"
+}
+
+// teradataconversion_sql (generator.py L4179).
+func (g *Generator) teradataconversionSQL(expression *Expr) string {
+	g.unsupported("Teradata postfix conversion semantics are not supported")
+	return g.sql(New(KCast, "this", expression.This(), "to", expression.Arg("to")))
+}
+
+// teradatatitle_sql (generator.py L4183).
+func (g *Generator) teradatatitleSQL(expression *Expr) string {
+	g.unsupported("Teradata TITLE display headings are not supported")
+	return g.sqlKey(expression, "this")
+}
+
+// teradatanamed_sql (generator.py L4187).
+func (g *Generator) teradatanamedSQL(expression *Expr) string {
+	g.unsupported("Teradata NAMED on subexpressions is not supported")
+	return g.sqlKey(expression, "this")
 }
 
 // _jsonobject_sql (generator.py L3793).
@@ -354,8 +391,15 @@ func (g *Generator) baseInUnnestOp(unnest *Expr) string {
 	return "(SELECT " + g.sql(unnest) + ")"
 }
 
-// interval_sql (generator.py L3915).
+// interval_sql (generator.py L4310).
 func (g *Generator) baseIntervalSQL(expression *Expr) string {
+	includeKeyword := !g.s.AUTO_REFRESH_BARE_INTERVALS ||
+		!expression.FindAncestor(KAutoRefreshProperty, KSelect).IsA(KAutoRefreshProperty)
+	intervalKeyword := ""
+	if includeKeyword {
+		intervalKeyword = "INTERVAL"
+	}
+
 	unitExpression := expression.ArgE("unit")
 	unit := ""
 	if unitExpression != nil {
@@ -376,25 +420,31 @@ func (g *Generator) baseIntervalSQL(expression *Expr) string {
 			this = expression.This().Name()
 		}
 		if this != "" {
-			if unitExpression != nil && unitExpression.IsA(KIntervalSpan) {
-				return "INTERVAL '" + this + "'" + unit
+			if intervalKeyword != "" {
+				intervalKeyword += " "
 			}
-			return "INTERVAL '" + this + unit + "'"
+			if unitExpression != nil && unitExpression.IsA(KIntervalSpan) {
+				return intervalKeyword + g.sql(LiteralString(this)) + unit
+			}
+			return intervalKeyword + g.sql(LiteralString(this+unit))
 		}
-		return "INTERVAL" + unit
+		return intervalKeyword + unit
 	}
 
 	this := g.sqlKey(expression, "this")
 	if this != "" {
-		unwrapped := expression.This().IsA(g.s.UNWRAPPED_INTERVAL_VALUES...)
-		if unwrapped {
+		if !includeKeyword && expression.This() != nil && expression.This().IsString() {
+			this = expression.This().Name()
+		}
+		if expression.This() == nil || !expression.This().IsA(g.s.UNWRAPPED_INTERVAL_VALUES...) {
+			this = "(" + this + ")"
+		}
+		if includeKeyword {
 			this = " " + this
-		} else {
-			this = " (" + this + ")"
 		}
 	}
 
-	return "INTERVAL" + this + unit
+	return intervalKeyword + this + unit
 }
 
 // return_sql (generator.py L3937).
@@ -433,7 +483,12 @@ func (g *Generator) parenSQL(expression *Expr) string {
 	return "(" + sql + g.segSep(")", "")
 }
 
-// neg_sql (generator.py L3961).
+// pos_sql (generator.py L4369).
+func (g *Generator) basePosSQL(expression *Expr) string {
+	return "+" + g.sqlKey(expression, "this")
+}
+
+// neg_sql (generator.py L4372).
 func (g *Generator) negSQL(expression *Expr) string {
 	// This makes sure we don't convert "- - 5" to "--5", which is a comment
 	thisSQL := g.sqlKey(expression, "this")

@@ -495,8 +495,8 @@ func smpDatetimeFloor(d smpDT, unit string, dialect *Dialect) smpDT {
 	case "month":
 		result = d.replaceYMD(int64(d.year), d.month, 1)
 	case "week":
-		// Assuming week starts on Monday (0) and ends on Sunday (6)
-		days := int64(d.weekday() - dialect.S.WEEK_OFFSET)
+		// Week truncation respects dialect.WEEK_OFFSET (0=Monday, -1=Sunday)
+		days := int64(((d.weekday()-dialect.S.WEEK_OFFSET)%7 + 7) % 7)
 		result = smpAddTimedelta(d, smpNewTimedelta(days, 0, 0, 0, 0).neg())
 	case "day":
 		result = d
@@ -509,6 +509,17 @@ func smpDatetimeFloor(d smpDT, unit string, dialect *Dialect) smpDT {
 		result.hour, result.minute, result.second, result.usec = 0, 0, 0, 0
 	}
 	return result
+}
+
+func smpTruncUnit(unit *Expr, dialect *Dialect) string {
+	if unit.IsA(KWeekStart) {
+		dow, ok := WEEK_START_DAY_TO_DOW[pyUpper(unit.Name())]
+		if !ok || dow != weekOffsetToDow(dialect.S.WEEK_OFFSET) {
+			panic(&smpUnsupportedUnit{msg: "Unsupported unit: " + unit.Name()})
+		}
+		return "week"
+	}
+	return pyLower(unit.Name())
 }
 
 // smpDateCeil mirrors simplify.date_ceil.
@@ -572,13 +583,7 @@ func smpIsType(e *Expr, dtypes ...DType) bool {
 
 // smpBinop mirrors Expr._binop(klass, other) (used by the Python operators <, >=, .eq(), .is_()).
 func smpBinop(kind Kind, this, other *Expr) *Expr {
-	this = this.Copy()
-	other = other.Copy()
-	if !this.IsA(kind) && !other.IsA(kind) {
-		this = wrapIfKind(this, KBinary)
-		other = wrapIfKind(other, KBinary)
-	}
-	return New(kind, "this", this, "expression", other)
+	return exprBinop(kind, this, other)
 }
 
 // smpWhileChanging mirrors sqlglot.helper.while_changing.

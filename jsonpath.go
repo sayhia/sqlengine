@@ -28,7 +28,6 @@ func baseJSONPathTokenizerSettings() *TokenizerSettings {
 		COMMANDS:                   newTokenSet(TK_COMMAND, TK_EXECUTE, TK_FETCH, TK_RENAME, TK_SHOW),
 		COMMAND_PREFIX_TOKENS:      newTokenSet(TK_SEMICOLON, TK_BEGIN),
 		COMMENTS:                   [][2]string{{"--", ""}, {"/*", "*/"}},
-		ESCAPE_FOLLOW_CHARS:        nil,
 		HEREDOC_STRINGS:            nil,
 		HEREDOC_STRING_ALTERNATIVE: TK_VAR,
 		HEREDOC_TAG_IS_IDENTIFIER:  false,
@@ -67,8 +66,7 @@ func baseJSONPathTokenizerSettings() *TokenizerSettings {
 		VAR_SINGLE_TOKENS:                     newStrSet(),
 		_BYTE_STRING_ESCAPES:                  newStrSet("\\"),
 		// HINT_START is not in KEYWORDS, so no "/*+" entry.
-		_COMMENTS:            map[string]string{"--": "", "/*": "*/", "{#": "#}"},
-		_ESCAPE_FOLLOW_CHARS: newStrSet(),
+		_COMMENTS: map[string]string{"--": "", "/*": "*/", "{#": "#}"},
 		_FORMAT_STRINGS: map[string]formatString{
 			"n'": {"'", TK_NATIONAL_STRING},
 			"N'": {"'", TK_NATIONAL_STRING},
@@ -248,7 +246,14 @@ func parseJSONPath(path string, d *Dialect) (result *Expr, err error) {
 		}
 
 		if number != "" {
-			return jsonPathPyInt(number)
+			if !isPyInt(number) {
+				panic(&ParseError{Msg: errorMsg("Invalid integer index: " + number)})
+			}
+			n, err := strconv.Atoi(strings.ReplaceAll(pyStrip(number), "_", ""))
+			if err != nil {
+				panic(&ParseError{Msg: errorMsg("Invalid integer index: " + number)})
+			}
+			return n
 		}
 
 		return false
@@ -281,14 +286,14 @@ func parseJSONPath(path string, d *Dialect) (result *Expr, err error) {
 			for match(TK_COMMA) != nil {
 				literal = parseSlice()
 
-				if truthy(literal) {
+				if _, ok := literal.(string); ok || !jsonPathIsFalse(literal) {
 					indexes = append(indexes, literal)
 				}
 			}
 
 			if len(indexes) == 1 {
-				le, isExpr := literal.(*Expr)
-				if _, ok := literal.(string); ok {
+				le, isExpr := indexes[0].(*Expr)
+				if _, ok := indexes[0].(string); ok {
 					node = New(KJSONPathKey, "this", indexes[0])
 				} else if isExpr && le.IsA(KJSONPathPart) && le.IsA(KJSONPathScript, KJSONPathFilter) {
 					node = New(KJSONPathSelector, "this", indexes[0])
@@ -544,8 +549,10 @@ func (d *Dialect) baseToJSONPath(path *Expr) *Expr {
 		if err == nil {
 			return parsed
 		}
-		if _, ok := err.(*ParseError); !ok {
-			// Only ParseError is caught; anything else propagates.
+		switch err.(type) {
+		case *ParseError, *TokenError:
+		default:
+			// Only ParseError and TokenError are caught; anything else propagates.
 			panic(err)
 		}
 		// sqlglot logs "Invalid JSON path syntax" here when STRICT_JSON_PATH_SYNTAX is set

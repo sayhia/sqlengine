@@ -668,41 +668,42 @@ func (e *Expr) IsInt() bool {
 	if !e.IsNumber() {
 		return false
 	}
-	v, isInt := e.toPyNumber()
-	if v == nil && !isInt {
-		n := e
-		for n.IsA(KNeg) {
-			n = n.This()
-		}
-		if !pyDecimalValid(n.ThisS()) {
-			// Literal.to_py: Decimal(self.this) raises InvalidOperation.
-			panic(&ValueError{Msg: "[<class 'decimal.ConversionSyntax'>]"})
-		}
-	}
+	_, isInt := e.toPyNumber()
 	return isInt
 }
 
-// IsStar mirrors the `is_star` property.
+// IsStar mirrors the `is_star` property (including iterative _is_star traversal).
 func (e *Expr) IsStar() bool {
 	if e == nil {
 		return false
 	}
-	switch propOwner_is_star[e.kind] {
-	case KDot:
-		return e.Expression().IsStar()
-	case KSetOperation:
-		return e.This().IsStar() || e.Expression().IsStar()
-	case KSelect:
-		for _, x := range e.Expressions() {
-			if x.IsStar() {
+	stack := []*Expr{e}
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if node == nil {
+			continue
+		}
+		switch propOwner_is_star[node.kind] {
+		case KDot:
+			stack = append(stack, node.Expression())
+		case KSetOperation:
+			stack = append(stack, node.Expression(), node.This())
+		case KSelect:
+			for _, x := range node.Expressions() {
+				if x.IsStar() {
+					return true
+				}
+			}
+		case KSubquery:
+			stack = append(stack, node.This())
+		default:
+			if node.IsA(KStar) || (node.IsA(KColumn) && node.This().IsA(KStar)) {
 				return true
 			}
 		}
-		return false
-	case KSubquery:
-		return e.This().IsStar()
 	}
-	return e.IsA(KStar) || (e.IsA(KColumn) && e.This().IsA(KStar))
+	return false
 }
 
 // Type mirrors the `type` property.

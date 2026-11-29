@@ -261,15 +261,43 @@ func typingSnowflakeAnnotateStrToTime(a *TypeAnnotator, expression *Expr) *Expr 
 	return expression
 }
 
+func typingSnowflakeAnnotateFloorCeil(a *TypeAnnotator, expression *Expr) *Expr {
+	if annIsTypeSet(expression.This(), DataType_TEXT_TYPES) {
+		if expression.Arg("decimals") == nil {
+			return a.setType(expression, DT_DOUBLE)
+		}
+		return a.setType(expression, DT_UNKNOWN)
+	}
+	if expression.This().IsTypeOf(DT_VARIANT) {
+		return a.setType(expression, DT_DOUBLE)
+	}
+	return typingAnnotateByNumericArg(a, expression)
+}
+
 func typingSnowflakeMetadata() ExprMetadataType {
 	m := typingMetadata("").copy()
 
+	m.annotators("typing/snowflake.py:242", func(a *TypeAnnotator, e *Expr) { typingSnowflakeAnnotateFloorCeil(a, e) }, KCeil, KFloor)
+	m.annotators("typing/snowflake.py:258", func(a *TypeAnnotator, e *Expr) {
+		if annIsTypeSet(e.This(), DataType_FLOAT_TYPES) {
+			a.setType(e, DT_DOUBLE)
+		} else {
+			a.setType(e, DT_INT)
+		}
+	}, KSign)
+	m.annotators("typing/snowflake.py:263", func(a *TypeAnnotator, e *Expr) {
+		if e.ArgB("is_character") {
+			a.setType(e, DT_VARCHAR)
+		} else {
+			a.setType(e, DT_BINARY)
+		}
+	}, KHexString)
 	m.annotators(
-		"typing/snowflake.py:245", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this") },
+		"typing/snowflake.py:268", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this") },
 		KAddMonths,
-		KCeil,
+		KArrayDistinct,
+		KArrayExcept,
 		KDateTrunc,
-		KFloor,
 		KLeft,
 		KMode,
 		KPad,
@@ -325,7 +353,6 @@ func typingSnowflakeMetadata() ExprMetadataType {
 		KDecryptRaw,
 		KEncrypt,
 		KEncryptRaw,
-		KHexString,
 		KMD5Digest,
 		KSHA1Digest,
 		KSHA2Digest,
@@ -353,7 +380,7 @@ func typingSnowflakeMetadata() ExprMetadataType {
 		KPreviousDay,
 	)
 	m.annotators(
-		"typing/snowflake.py:346", func(a *TypeAnnotator, e *Expr) {
+		"typing/snowflake.py:368", func(a *TypeAnnotator, e *Expr) {
 			a.setType(e, DataTypeBuild("NUMBER", MustDialect("snowflake"), false, true))
 		},
 		KBitwiseAndAgg,
@@ -368,8 +395,6 @@ func typingSnowflakeMetadata() ExprMetadataType {
 		KApproxPercentileEstimate,
 		KApproximateSimilarity,
 		KCosineDistance,
-		KCovarPop,
-		KCovarSamp,
 		KDotProduct,
 		KEuclideanDistance,
 		KManhattanDistance,
@@ -495,12 +520,12 @@ func typingSnowflakeMetadata() ExprMetadataType {
 		KCurrentWarehouse,
 		KCurrentOrganizationUser,
 		KCurrentRegion,
-		KCurrentRole,
 		KCurrentRoleType,
 		KCurrentOrganizationName,
 		KDecompressString,
 		KHexDecodeString,
 		KHex,
+		KJSONFormat,
 		KRandstr,
 		KRegexpExtract,
 		KRegexpReplace,
@@ -525,8 +550,8 @@ func typingSnowflakeMetadata() ExprMetadataType {
 	)
 	m.annotators("typing/snowflake.py:83", func(a *TypeAnnotator, e *Expr) { typingSnowflakeAnnotateArgMaxMin(a, e) }, KArgMax)
 	m.annotators("typing/snowflake.py:83", func(a *TypeAnnotator, e *Expr) { typingSnowflakeAnnotateArgMaxMin(a, e) }, KArgMin)
-	m.annotators("typing/snowflake.py:547", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "expressions") }, KConcatWs)
-	m.annotators("typing/snowflake.py:549", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/snowflake.py:567", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "expressions") }, KConcatWs)
+	m.annotators("typing/snowflake.py:569", func(a *TypeAnnotator, e *Expr) {
 		if e.ArgB("source_tz") {
 			a.setType(e, DT_TIMESTAMPNTZ)
 		} else {
@@ -535,7 +560,7 @@ func typingSnowflakeMetadata() ExprMetadataType {
 	}, KConvertTimezone)
 	m.annotators("typing/snowflake.py:43", func(a *TypeAnnotator, e *Expr) { typingSnowflakeAnnotateDateOrTimeAdd(a, e) }, KDateAdd)
 	m.annotators("typing/snowflake.py:54", func(a *TypeAnnotator, e *Expr) { typingSnowflakeAnnotateDecodeCase(a, e) }, KDecodeCase)
-	m.annotators("typing/snowflake.py:557", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/snowflake.py:577", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, DataTypeBuild("NUMBER(19, 0)", MustDialect("snowflake"), false, true))
 	}, KHashAgg)
 	m.annotators("typing/snowflake.py:111", func(a *TypeAnnotator, e *Expr) { typingSnowflakeAnnotateMedian(a, e) }, KMedian)

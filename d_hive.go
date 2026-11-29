@@ -3,6 +3,11 @@ package sqlengine
 // Port of sqlglot/parsers/hive.py (HiveParser) and the Hive dialect wiring.
 // The generator (sqlglot/generators/hive.py) lives in d_hive_generator.go.
 
+import (
+	"strconv"
+	"strings"
+)
+
 func init() { registerCustomizer("hive", customizeHive) }
 
 func customizeHive(d *Dialect) {
@@ -70,6 +75,15 @@ func customizeHiveParser(d *Dialect) {
 		return New(KArrayAgg, "this", seqGet(args, 0), "nulls_excluded", true)
 	}
 	F["COLLECT_SET"] = fromArgList(KArrayUniqueAgg)
+	F["CONCAT_WS"] = func(args []*Expr, d *Dialect) *Expr {
+		return New(
+			KConcatWs,
+			"expressions", args,
+			"safe", !d.S.STRICT_STRING_CONCAT,
+			"coalesce", d.S.CONCAT_WS_COALESCE,
+			"flatten", true,
+		)
+	}
 	F["DATE_ADD"] = func(args []*Expr, d *Dialect) *Expr {
 		return New(KTsOrDsAdd, "this", seqGet(args, 0), "expression", seqGet(args, 1), "unit", LiteralString("DAY"))
 	}
@@ -154,11 +168,141 @@ func customizeHiveParser(d *Dialect) {
 	P.PROPERTY_PARSERS["USING"] = noKwargsE(hiveParseUsingProperty)
 
 	P.ALTER_PARSERS["CHANGE"] = func(p *Parser) any { return anyExpr(hiveParseAlterTableChange(p)) }
+	P.ALTER_PARSERS["REPLACE"] = func(p *Parser) any { return anyExpr(hiveParseAlterTableReplaceColumns(p)) }
 
+	P.h.buildCast = hiveBuildCast
 	P.h.parseTypes = hiveParseTypes
 	P.h.parsePartitionAndOrder = hiveParsePartitionAndOrder
 	P.h.parseParameter = hiveParseParameter
 	P.h.toPropEq = hiveToPropEq
+}
+
+// hiveDecimalPrecisionScale computes Python Decimal(s).as_tuple() precision and scale.
+func hiveDecimalPrecisionScale(s string) (precision, scale int, hasNonZero bool, ok bool) {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "_", "")
+	if s == "" {
+		return 0, 0, false, false
+	}
+	if s[0] == '+' || s[0] == '-' {
+		s = s[1:]
+	}
+	exp := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.Atoi(s[i+1:])
+		if err != nil {
+			return 0, 0, false, false
+		}
+		exp = e
+		s = s[:i]
+	}
+	intPart, fracPart := s, ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart, fracPart = s[:i], s[i+1:]
+	}
+	raw := intPart + fracPart
+	if raw == "" {
+		return 0, 0, false, false
+	}
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return 0, 0, false, false
+		}
+		if c != '0' {
+			hasNonZero = true
+		}
+	}
+	digits := strings.TrimLeft(raw, "0")
+	if digits == "" {
+		digits = "0"
+	}
+	return len(digits), -(exp - len(fracPart)), hasNonZero, true
+}
+
+// hiveBuildCast mirrors HiveParser.build_cast.
+func hiveBuildCast(p *Parser, strict bool, kv ...any) *Expr {
+	if p.prev.ok() && upperText(p.prev) == "BD" {
+		var this *Expr
+		for i := 0; i+1 < len(kv); i += 2 {
+			if kv[i] == "this" {
+				this, _ = kv[i+1].(*Expr)
+				break
+			}
+		}
+		if this != nil {
+			precision, scale, hasNonZero, ok := hiveDecimalPrecisionScale(this.Name())
+			if !ok {
+				panic(&ValueError{Msg: "[<class 'decimal.ConversionSyntax'>]"})
+			}
+			raw := this.Name()
+			if p.s.NORMALIZE_DECIMAL_LITERALS {
+				if !hasNonZero {
+					precision, scale = 1, 0
+				} else {
+					trimmed := strings.TrimLeft(strings.ReplaceAll(strings.TrimLeft(strings.TrimSpace(raw), "+-"), "_", ""), "0")
+					// Strip trailing fractional zeros when scale > 0.
+					if i := strings.IndexAny(trimmed, "eE"); i >= 0 {
+						trimmed = trimmed[:i]
+					}
+					trimmed = strings.ReplaceAll(trimmed, ".", "")
+					for scale > 0 && precision > 0 && precision <= len(trimmed) && trimmed[precision-1] == '0' {
+						precision--
+						scale--
+					}
+				}
+			}
+			if scale < 0 && !p.s.DECIMAL_LITERALS_ALLOW_NEGATIVE_SCALE {
+				precision -= scale
+				scale = 0
+			}
+			newThis := this
+			if scale >= 0 {
+				newThis = LiteralString(this.Name())
+			}
+			if precision < scale {
+				precision = scale
+			}
+			toType := New(KDataType, "this", DT_DECIMAL, "expressions", []*Expr{
+				New(KDataTypeParam, "this", LiteralInt(precision)),
+				New(KDataTypeParam, "this", LiteralInt(scale)),
+			})
+			out := make([]any, 0, len(kv)+4)
+			seenThis, seenTo := false, false
+			for i := 0; i+1 < len(kv); i += 2 {
+				switch kv[i] {
+				case "this":
+					out = append(out, "this", newThis)
+					seenThis = true
+				case "to":
+					out = append(out, "to", toType)
+					seenTo = true
+				default:
+					out = append(out, kv[i], kv[i+1])
+				}
+			}
+			if !seenThis {
+				out = append(out, "this", newThis)
+			}
+			if !seenTo {
+				out = append(out, "to", toType)
+			}
+			kv = out
+		}
+	}
+	return p.baseBuildCast(strict, kv...)
+}
+
+// hiveParseAlterTableReplaceColumns mirrors HiveParser._parse_alter_table_replace_columns.
+func hiveParseAlterTableReplaceColumns(p *Parser) *Expr {
+	if !p.matchTextSeq("COLUMNS") {
+		return nil
+	}
+	expressions := tryParse(p, func() []*Expr {
+		return p.parseWrappedCSV(p.parseFieldDef, TK_COMMA, true)
+	}, false, func(xs []*Expr) bool { return len(xs) == 0 })
+	if len(expressions) > 0 {
+		return p.expression(New(KReplaceColumns, "expressions", expressions))
+	}
+	return nil
 }
 
 // hiveParseTransform mirrors HiveParser._parse_transform.
@@ -263,9 +407,11 @@ func hiveParseUsingProperty(p *Parser) *Expr {
 
 // hiveParsePartitionAndOrder mirrors HiveParser._parse_partition_and_order.
 func hiveParsePartitionAndOrder(p *Parser) ([]*Expr, *Expr) {
-	partition := []*Expr{}
-	if p.matchAny(TK_PARTITION_BY, TK_DISTRIBUTE_BY) {
+	var partition []*Expr
+	if p.match(TK_DISTRIBUTE_BY) {
 		partition = p.parseCSV(p.parseAssignment, TK_COMMA)
+	} else {
+		partition = p.parsePartitionBy()
 	}
 	order := p.parseOrder(nil, p.match(TK_SORT_BY))
 	return partition, order

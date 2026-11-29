@@ -33,6 +33,10 @@ func (p *Parser) baseParsePropertyBefore() any {
 		p.raiseError(fmt.Sprintf("Cannot parse property '%s'", p.prev.Text), nil)
 	}
 
+	if p.matchPair(TK_CHAR, TK_SET) {
+		return chunkANormAny(p.parseCharacterSet(kw.default_))
+	}
+
 	return nil
 }
 
@@ -57,13 +61,22 @@ func (p *Parser) parseWrappedProperties() []*Expr {
 }
 
 // _parse_property (parser.py L2822).
-func (p *Parser) parseProperty() any {
+func (p *Parser) baseParseProperty() any {
 	if matchTextKeys(p, p.s.PROPERTY_PARSERS) {
 		return chunkANormAny(p.s.PROPERTY_PARSERS[upperText(p.prev)](p, propKwargs{}))
 	}
 
-	if p.match(TK_DEFAULT) && matchTextKeys(p, p.s.PROPERTY_PARSERS) {
-		return chunkANormAny(p.s.PROPERTY_PARSERS[upperText(p.prev)](p, propKwargs{default_: true}))
+	if p.matchPair(TK_CHAR, TK_SET) {
+		return chunkANormAny(p.parseCharacterSet(false))
+	}
+
+	if p.match(TK_DEFAULT) {
+		if matchTextKeys(p, p.s.PROPERTY_PARSERS) {
+			return chunkANormAny(p.s.PROPERTY_PARSERS[upperText(p.prev)](p, propKwargs{default_: true}))
+		}
+		if p.matchPair(TK_CHAR, TK_SET) {
+			return chunkANormAny(p.parseCharacterSet(true))
+		}
 	}
 
 	if p.matchTextSeq("COMPOUND", "SORTKEY") {
@@ -72,6 +85,10 @@ func (p *Parser) parseProperty() any {
 
 	if p.matchTextSeq("PARAMETER", "STYLE", "PANDAS") {
 		return p.expression(New(KParameterStyleProperty, "this", "PANDAS"))
+	}
+
+	if p.matchTextSeq("NOT", "DETERMINISTIC") {
+		return p.expression(New(KStabilityProperty, "this", LiteralString("VOLATILE")))
 	}
 
 	index := p.index
@@ -86,10 +103,20 @@ func (p *Parser) parseProperty() any {
 
 // _parse_key_value_property (parser.py L2844).
 func (p *Parser) parseKeyValueProperty(parseValue func() *Expr) *Expr {
-	index := p.index
-	key := p.parseColumn()
+	return p.parseKeyValuePropertyOpts(parseValue, false)
+}
 
-	if !p.match(TK_EQ) {
+func (p *Parser) parseKeyValuePropertyOpts(parseValue func() *Expr, optional bool) *Expr {
+	index := p.index
+	var key *Expr
+	if optional {
+		key = p.parseString()
+	}
+	if key == nil {
+		key = p.parseColumn()
+	}
+
+	if !p.match(TK_EQ) && !optional {
 		p.retreat(index)
 		return nil
 	}
@@ -161,7 +188,8 @@ func (p *Parser) parseUnquotedField() *Expr {
 	field := p.parseField(false, nil, false)
 	if field.IsA(KIdentifier) && !field.ArgB("quoted") {
 		// exp.var(<expression>) takes the expression's name (no empty-name check for expressions)
-		field = VarExpr(field.Name())
+		comments := field.Comments()
+		field = p.expressionC(VarExpr(field.Name()), comments)
 	}
 
 	return field
@@ -190,6 +218,9 @@ func (p *Parser) parseProperties(before bool) *Expr {
 			break
 		}
 		properties = append(properties, chunkAEnsureList(prop)...)
+		if len(properties) > 0 {
+			p.matchExpr(TK_COMMA, properties[len(properties)-1])
+		}
 	}
 
 	if len(properties) > 0 {
@@ -654,10 +685,22 @@ func (p *Parser) parseLocking() *Expr {
 
 // _parse_partition_by (parser.py L3279).
 func (p *Parser) parsePartitionBy() []*Expr {
-	if p.match(TK_PARTITION_BY) {
-		return p.parseCSV(p.parseDisjunction, TK_COMMA)
+	if !p.match(TK_PARTITION_BY) {
+		return []*Expr{}
 	}
-	return []*Expr{}
+	comments := p.prevComments
+
+	if p.s.ID_VAR_TOKENS.Has(p.next.Type) && p.matchTextSeq("EXCLUDING") {
+		return []*Expr{
+			p.expression(New(KPartitionByExcluding, "expressions", p.parseCSV(p.parseDisjunction, TK_COMMA))),
+		}
+	}
+
+	expressions := p.parseCSV(p.parseDisjunction, TK_COMMA)
+	if len(expressions) > 0 && len(comments) > 0 {
+		expressions[0].AddComments(comments, true)
+	}
+	return expressions
 }
 
 // _parse_partition_bound_spec (parser.py L3284).

@@ -11,8 +11,12 @@ func customizeOracle(d *Dialect) {
 
 	// ---- OracleParser ----
 	P := d.P
+	P.STRING_AGG_DEFAULT_SEPARATOR_SET = true
 
 	delete(P.FUNCTIONS, "TO_BOOLEAN")
+	P.FUNCTIONS["ADD_MONTHS"] = func(args []*Expr, _ *Dialect) *Expr {
+		return New(KAddMonths, "this", seqGet(args, 0), "expression", seqGet(args, 1), "preserve_end_of_month", true)
+	}
 	P.FUNCTIONS["CONVERT"] = fromArgList(KConvertToCharset)
 	P.FUNCTIONS["L2_DISTANCE"] = fromArgList(KEuclideanDistance)
 	P.FUNCTIONS["NVL"] = func(args []*Expr, _ *Dialect) *Expr { return buildCoalesce(args, true, nil) }
@@ -21,9 +25,10 @@ func customizeOracle(d *Dialect) {
 	}
 	P.FUNCTIONS["TO_CHAR"] = buildTimetostrOrTochar
 	P.FUNCTIONS["TO_TIMESTAMP"] = oracleBuildToTimestamp
-	P.FUNCTIONS["TO_DATE"] = buildFormattedTime(KStrToDate, "", nil)
-	P.FUNCTIONS["TRUNC"] = func(args []*Expr, d *Dialect) *Expr {
-		return buildTrunc(args, d, false, "DD", true, false)
+	P.FUNCTIONS["TO_DATE"] = oracleBuildStrToTime(KStrToDate)
+	P.FUNCTIONS["TRUNC"] = buildFormattedTrunc
+	P.FUNCTIONS["VARIANCE"] = func(args []*Expr, _ *Dialect) *Expr {
+		return New(KVariance, "this", seqGet(args, 0), "single_value_returns_zero", true)
 	}
 
 	P.NO_PAREN_FUNCTION_PARSERS["NEXT"] = func(p *Parser) *Expr { return p.parseNextValueFor() }
@@ -39,6 +44,7 @@ func customizeOracle(d *Dialect) {
 	P.FUNCTION_PARSERS["JSON_ARRAY"] = oracleParseOracleJSONArray
 	P.FUNCTION_PARSERS["JSON_ARRAYAGG"] = oracleParseOracleJSONArrayagg
 	P.FUNCTION_PARSERS["JSON_EXISTS"] = oracleParseJSONExists
+	P.FUNCTION_PARSERS["JSON_VALUE"] = func(p *Parser) *Expr { return p.parseJsonValue() }
 	P.FUNCTION_PARSERS["LISTAGG"] = func(p *Parser) *Expr { return p.parseStringAgg() }
 	P.FUNCTION_PARSERS["TO_NUMBER"] = oracleParseToNumber
 
@@ -57,6 +63,18 @@ func customizeOracle(d *Dialect) {
 	P.PROPERTY_PARSERS["FORCE"] = noKwargsE(func(p *Parser) *Expr {
 		return p.expression(New(KForceProperty))
 	})
+	P.PROPERTY_PARSERS["TABLESPACE"] = noKwargsE(func(p *Parser) *Expr {
+		return p.expression(New(KTableSpaceProperty, "this", p.parseIdVar(true, nil)))
+	})
+	for _, prop := range []string{"PCTFREE", "PCTUSED", "INITRANS", "MAXTRANS"} {
+		P.PROPERTY_PARSERS[prop] = noKwargsE(oracleParsePhysicalProperty)
+	}
+	for _, prop := range []string{"LOGGING", "NOLOGGING"} {
+		P.PROPERTY_PARSERS[prop] = noKwargsE(func(p *Parser) *Expr {
+			return p.expression(New(KPhysicalProperty, "this", pyUpper(p.prev.Text)))
+		})
+	}
+	P.PROPERTY_PARSERS["STORAGE"] = noKwargsE(oracleParseStorage)
 
 	P.QUERY_MODIFIER_PARSERS[TK_ORDER_SIBLINGS_BY] = func(p *Parser) (string, any) {
 		return "order", anyExpr(p.parseOrder(nil, false))
@@ -98,33 +116,35 @@ func customizeOracle(d *Dialect) {
 	G.AFTER_HAVING_MODIFIER_TRANSFORMS_KEYS = keys
 
 	T := G.TRANSFORMS
+	T[KApproxDistinct] = approxCountDistinctSQL
+	T[KPivot] = transformPreprocess([]func(*Expr) *Expr{transformUnqualifyPivotFields}, nil)
 	T[KGroupConcat] = func(g *Generator, e *Expr) string {
 		return groupconcatSQL(g, e, "LISTAGG", ",", true, true)
 	}
 	T[KDateStrToDate] = func(g *Generator, e *Expr) string {
 		return g.fn("TO_DATE", e.Arg("this"), LiteralString("YYYY-MM-DD"))
 	}
-	T[KDateTrunc] = func(g *Generator, e *Expr) string {
-		return g.fn("TRUNC", e.Arg("this"), e.ArgE("unit"))
-	}
+	T[KDateTrunc] = dateTruncToTruncSQL
 	T[KEuclideanDistance] = renameFunc("L2_DISTANCE")
 	T[KILike] = noIlikeSQL
 	T[KLogicalOr] = renameFunc("MAX")
 	T[KLogicalAnd] = renameFunc("MIN")
-	T[KMod] = renameFunc("MOD")
+	T[KMod] = modFuncSQL
+	T[KNthValue] = nthValueFromSQL
 	T[KRand] = renameFunc("DBMS_RANDOM.VALUE")
 	T[KSelect] = transformPreprocess([]func(*Expr) *Expr{
 		transformEliminateDistinctOn,
 		transformEliminateQualify,
+		transformEliminateSemiAndAntiJoins,
 	}, nil)
 	T[KStrPosition] = func(g *Generator, e *Expr) string {
 		return strpositionSQL(g, e, "INSTR", true, true, true)
 	}
 	T[KStrToTime] = func(g *Generator, e *Expr) string {
-		return g.fn("TO_TIMESTAMP", e.Arg("this"), oracleFormatTimeArg(g, e))
+		return g.fn("TO_TIMESTAMP", e.Arg("this"), oracleFormatTimeArg(g, e), e.Arg("nlsparam"))
 	}
 	T[KStrToDate] = func(g *Generator, e *Expr) string {
-		return g.fn("TO_DATE", e.Arg("this"), oracleFormatTimeArg(g, e))
+		return g.fn("TO_DATE", e.Arg("this"), oracleFormatTimeArg(g, e), e.Arg("nlsparam"))
 	}
 	T[KSubquery] = func(g *Generator, e *Expr) string { return g.subquerySQL(e, " ") }
 	T[KSubstring] = renameFunc("SUBSTR")
@@ -150,14 +170,21 @@ func customizeOracle(d *Dialect) {
 	}
 	T[KUtcTimestamp] = renameFunc("UTC_TIMESTAMP")
 	T[KUtcTime] = renameFunc("UTC_TIME")
+	T[KVariancePop] = renameFunc("VAR_POP")
 	T[KSystimestamp] = func(_ *Generator, _ *Expr) string { return "SYSTIMESTAMP" }
+	T[KTableSpaceProperty] = func(g *Generator, e *Expr) string {
+		return "TABLESPACE " + g.sqlKey(e, "this")
+	}
 
+	G.methods[KPhysicalProperty] = oraclePhysicalpropertySQL
+	G.methods[KStorageProperty] = oracleStoragepropertySQL
 	G.methods[KCurrentTimestamp] = oracleCurrenttimestampSQL
 	G.methods[KCoalesce] = oracleCoalesceSQL
 	G.methods[KIsAscii] = oracleIsasciiSQL
 
 	G.h.offsetSQL = oracleOffsetSQL
-	G.h.addColumnSQL = oracleAddColumnSQL
+	G.h.versionSQL = oracleVersionSQL
+	G.h.varianceSQL = oracleVarianceSQL
 	G.h.queryoptionSQL = oracleQueryoptionSQL
 	G.h.intoSQL = oracleIntoSQL
 	G.h.hintSQL = oracleHintSQL
@@ -179,13 +206,71 @@ func oracleCanQuote(d *Dialect, id *Expr, identify string) bool {
 // ---------------------------------------------------------------------------------------------
 // Parser
 
+// oracleBuildStrToTime mirrors parsers/oracle.py:_build_str_to_time.
+func oracleBuildStrToTime(kind Kind) FuncBuilder {
+	return func(args []*Expr, d *Dialect) *Expr {
+		expr := buildFormattedTime(kind, "", nil)(args, d)
+		expr.Set("nlsparam", seqGet(args, 2))
+		return expr
+	}
+}
+
 // oracleBuildToTimestamp mirrors parsers/oracle.py:_build_to_timestamp.
 func oracleBuildToTimestamp(args []*Expr, d *Dialect) *Expr {
 	if len(args) == 1 {
 		return New(KAnonymous, "this", "TO_TIMESTAMP", "expressions", args)
 	}
 
-	return buildFormattedTime(KStrToTime, "", nil)(args, d)
+	return oracleBuildStrToTime(KStrToTime)(args, d)
+}
+
+func oracleParsePhysicalProperty(p *Parser) *Expr {
+	name := pyUpper(p.prev.Text)
+	value := p.parseNumber()
+	if value == nil {
+		p.raiseError("Expected value for "+name, nil)
+	}
+	return p.expression(New(KPhysicalProperty, "this", name, "value", value))
+}
+
+func oracleParseStorage(p *Parser) *Expr {
+	storage := p.parseWrapped(func() *Expr {
+		var options []*Expr
+		for p.matchTexts(
+			"INITIAL", "NEXT", "MINEXTENTS", "MAXEXTENTS", "MAXSIZE",
+			"PCTINCREASE", "FREELISTS", "FREELIST", "BUFFER_POOL", "FLASH_CACHE", "CELL_FLASH_CACHE",
+		) {
+			name := pyUpper(p.prev.Text)
+			if name == "FREELIST" {
+				if !p.matchTextSeq("GROUPS") {
+					p.raiseError("Expected GROUPS after FREELIST", nil)
+				}
+				name = "FREELIST GROUPS"
+			}
+			var value *Expr
+			if name == "BUFFER_POOL" || name == "FLASH_CACHE" || name == "CELL_FLASH_CACHE" {
+				third := "NONE"
+				if name == "BUFFER_POOL" {
+					third = "RECYCLE"
+				}
+				value = p.parseVarFromOptions(OptionsType{"KEEP": {}, "DEFAULT": {}, third: {}}, false)
+			} else if (name == "MAXEXTENTS" || name == "MAXSIZE") && p.matchTextSeq("UNLIMITED") {
+				value = VarExpr("UNLIMITED")
+			} else {
+				value = p.parseNumber()
+				if value != nil && (name == "INITIAL" || name == "NEXT" || name == "MAXSIZE") &&
+					p.matchTexts("K", "M", "G", "T", "P", "E") {
+					value = VarExpr(value.Name() + pyUpper(p.prev.Text))
+				}
+			}
+			if value == nil {
+				p.raiseError("Expected value for "+name, nil)
+			}
+			options = append(options, p.expression(New(KPhysicalProperty, "this", name, "value", value)))
+		}
+		return New(KStorageProperty, "expressions", options)
+	}, false)
+	return p.expression(storage)
 }
 
 // oracleBuildToTimestampFmtStr mirrors _build_to_timestamp([this, '"<fmt>"'], dialect), where the
@@ -382,12 +467,12 @@ func oracleParseInsertTable(p *Parser) *Expr {
 	this := p.parseTableParts(true, false, false, false)
 
 	if this.IsA(KTable) {
+		this.Set("partition", p.parsePartition())
+
 		aliasName := p.parseIdVar(false, nil)
 		if aliasName != nil {
 			this.Set("alias", New(KTableAlias, "this", aliasName))
 		}
-
-		this.Set("partition", p.parsePartition())
 
 		// Now parse the schema (column list) if present
 		return p.parseSchema(this)
@@ -439,9 +524,39 @@ func oracleOffsetSQL(g *Generator, e *Expr) string {
 	return g.baseOffsetSQL(e) + " ROWS"
 }
 
-// add_column_sql (generators/oracle.py L122).
-func oracleAddColumnSQL(g *Generator, e *Expr) string {
-	return "ADD " + g.sql(e)
+func oracleVarianceSQL(g *Generator, e *Expr, _ *Expr) string {
+	if e.ArgB("single_value_returns_zero") {
+		return g.fn("VARIANCE", e.This())
+	}
+	if e.This() != nil && e.This().IsA(KDistinct) {
+		g.unsupported("Oracle's VAR_SAMP does not support DISTINCT")
+	}
+	return g.fn("VAR_SAMP", e.This())
+}
+
+func oraclePhysicalpropertySQL(g *Generator, e *Expr) string {
+	value := g.sqlKey(e, "value")
+	if value != "" {
+		return e.Name() + " " + value
+	}
+	return e.Name()
+}
+
+func oracleStoragepropertySQL(g *Generator, e *Expr) string {
+	sp := " "
+	return "STORAGE (" + g.expressions(e, exprsOpts{sep: &sp, flat: true}) + ")"
+}
+
+func oracleVersionSQL(g *Generator, e *Expr) string {
+	if e.ArgS("kind") == "AS OF" {
+		value := e.Expression()
+		valueSQL := g.sql(value)
+		if e.Name() == "TIMESTAMP" && value != nil && value.IsString() {
+			valueSQL = g.fn("TO_TIMESTAMP", value, LiteralString("YYYY-MM-DD HH24:MI:SS.FF6"))
+		}
+		return "AS OF " + e.Name() + " " + valueSQL
+	}
+	return g.baseVersionSQL(e)
 }
 
 // queryoption_sql (generators/oracle.py L125).

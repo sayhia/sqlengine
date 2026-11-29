@@ -40,7 +40,7 @@ var tsqlDATE_DELTA_INTERVAL = map[string]string{
 }
 
 // tsqlDATE_FMT_RE mirrors parsers/tsql.py DATE_FMT_RE.
-var tsqlDATE_FMT_RE = regexp.MustCompile("([dD]{1,2})|([mM]{1,2})|([yY]{1,4})|([hH]{1,2})|([sS]{1,2})")
+var tsqlDATE_FMT_RE = regexp.MustCompile("([dD]{1,2})|([mM]{1,2})|([yY]{1,4})|([hH]{1,2})|([sS]{1,2})|([fF]{2,7})")
 
 // tsqlTRANSPILE_SAFE_NUMBER_FMT mirrors parsers/tsql.py TRANSPILE_SAFE_NUMBER_FMT (N = Numeric, C = Currency).
 var tsqlTRANSPILE_SAFE_NUMBER_FMT = newStrSet("N", "C")
@@ -205,13 +205,13 @@ func tsqlBuildHashbytes(args []*Expr, _ *Dialect) *Expr {
 		return WithValidateArgs(New(KMD5, "this", data), args[1:])
 	}
 	if kind == "SHA" || kind == "SHA1" {
-		return WithValidateArgs(New(KSHA, "this", data), args[1:])
+		return WithValidateArgs(New(KSHA1Digest, "this", data), args[1:])
 	}
 	if kind == "SHA2_256" {
-		return New(KSHA2, "this", data, "length", LiteralInt(256))
+		return New(KSHA2Digest, "this", data, "length", LiteralInt(256))
 	}
 	if kind == "SHA2_512" {
-		return New(KSHA2, "this", data, "length", LiteralInt(512))
+		return New(KSHA2Digest, "this", data, "length", LiteralInt(512))
 	}
 
 	anyArgs := make([]any, len(args))
@@ -392,10 +392,14 @@ func tsqlBuildJSONQuery(args []*Expr, d *Dialect) *Expr {
 		// value for path, JSON_QUERY returns the input expression.
 		args = append(args, LiteralString("$"))
 		// args.append(...) is visible to the caller's validation.
-		return WithValidateArgs(buildExtractJSONWithPath(KJSONExtract)(args, d), args)
+		jsonExtract := buildExtractJSONWithPath(KJSONExtract)(args, d)
+		jsonExtract.Set("json_query", true)
+		return WithValidateArgs(jsonExtract, args)
 	}
 
-	return buildExtractJSONWithPath(KJSONExtract)(args, d)
+	jsonExtract := buildExtractJSONWithPath(KJSONExtract)(args, d)
+	jsonExtract.Set("json_query", true)
+	return jsonExtract
 }
 
 // tsqlBuildDatetrunc mirrors parsers/tsql.py _build_datetrunc.
@@ -409,6 +413,12 @@ func tsqlBuildDatetrunc(args []*Expr, _ *Dialect) *Expr {
 
 	return New(KTimestampTrunc, "this", this, "unit", unit)
 }
+
+var tsqlBareTableHints = newStrSet(
+	"NOLOCK", "READUNCOMMITTED", "UPDLOCK", "REPEATABLEREAD", "SERIALIZABLE",
+	"READCOMMITTED", "TABLOCK", "TABLOCKX", "PAGLOCK", "ROWLOCK",
+	"NOWAIT", "READPAST", "XLOCK", "SNAPSHOT", "NOEXPAND",
+)
 
 // customizeTSQLParser applies the TSQLParser class body on top of the base Parser.
 func customizeTSQLParser(d *Dialect) {
@@ -442,6 +452,9 @@ func customizeTSQLParser(d *Dialect) {
 	P.FUNCTIONS["DATEDIFF_BIG"] = tsqlBuildDateDelta(KDateDiff, tsqlDATE_DELTA_INTERVAL, true)
 	P.FUNCTIONS["DATENAME"] = tsqlBuildFormattedTime(KTimeToStr, true)
 	P.FUNCTIONS["DATETIMEFROMPARTS"] = tsqlBuildDatetimefromparts
+	P.FUNCTIONS["DAY"] = func(args []*Expr, _ *Dialect) *Expr {
+		return New(KDay, "this", New(KTsOrDsToDate, "this", seqGet(args, 0), "default_date", LiteralString("1900-01-01")))
+	}
 	P.FUNCTIONS["EOMONTH"] = tsqlBuildEomonth
 	P.FUNCTIONS["FORMAT"] = tsqlBuildFormat
 	P.FUNCTIONS["GETDATE"] = fromArgList(KCurrentTimestamp)
@@ -451,6 +464,9 @@ func customizeTSQLParser(d *Dialect) {
 	P.FUNCTIONS["JSON_VALUE"] = buildExtractJSONWithPath(KJSONExtractScalar)
 	P.FUNCTIONS["LEN"] = tsqlBuildWithArgAsText(KLength)
 	P.FUNCTIONS["LEFT"] = tsqlBuildWithArgAsText(KLeft)
+	P.FUNCTIONS["MONTH"] = func(args []*Expr, _ *Dialect) *Expr {
+		return New(KMonth, "this", New(KTsOrDsToDate, "this", seqGet(args, 0), "default_date", LiteralString("1900-01-01")))
+	}
 	P.FUNCTIONS["NEWID"] = fromArgList(KUuid)
 	P.FUNCTIONS["RIGHT"] = tsqlBuildWithArgAsText(KRight)
 	P.FUNCTIONS["PARSENAME"] = tsqlBuildParsename
@@ -466,8 +482,10 @@ func customizeTSQLParser(d *Dialect) {
 	P.FUNCTIONS["SYSTEM_USER"] = fromArgList(KCurrentUser)
 	P.FUNCTIONS["TIMEFROMPARTS"] = tsqlBuildTimefromparts
 	P.FUNCTIONS["DATETRUNC"] = tsqlBuildDatetrunc
+	P.FUNCTIONS["YEAR"] = func(args []*Expr, _ *Dialect) *Expr {
+		return New(KYear, "this", New(KTsOrDsToDate, "this", seqGet(args, 0), "default_date", LiteralString("1900-01-01")))
+	}
 
-	P.STATEMENT_PARSERS[TK_DECLARE] = func(p *Parser) *Expr { return p.parseDeclare() }
 	P.STATEMENT_PARSERS[TK_EXECUTE] = tsqlParseExecute
 
 	P.RANGE_PARSERS[TK_DCOLON] = func(p *Parser, this *Expr) *Expr {
@@ -513,6 +531,8 @@ func customizeTSQLParser(d *Dialect) {
 	P.h.parseUserDefinedFunction = tsqlParseUserDefinedFunction
 	P.h.parseInto = tsqlParseInto
 	P.h.parseIdVar = tsqlParseIdVar
+	P.h.parseTablePart = tsqlParseTablePart
+	P.h.parseTable = tsqlParseTable
 	P.h.parseTableParts = tsqlParseTableParts
 	P.h.parseCreate = tsqlParseCreate
 	P.h.parseIf = tsqlParseIf
@@ -949,6 +969,55 @@ func tsqlParsePartition(p *Parser) *Expr {
 	return partition
 }
 
+func tsqlParseTablePart(p *Parser, schema bool) *Expr {
+	// Schema mode already skips function parsing; otherwise, '(' may start a bare table hint.
+	if !schema && p.next.Type == TK_L_PAREN {
+		index := p.index
+		p.advance(2)
+		isHint := p.matchTextSet(tsqlBareTableHints) && p.match(TK_R_PAREN)
+		p.retreat(index)
+
+		if isHint {
+			if this := p.parseIdVar(false, nil); this != nil {
+				return this
+			}
+		}
+	}
+
+	return p.baseParseTablePart(schema)
+}
+
+func tsqlParseTable(p *Parser, schema bool, joins bool, aliasTokens *TokenSet, parseBracket bool, isDbReference bool, parsePartition bool, consumePipe bool) *Expr {
+	table := p.baseParseTable(schema, joins, aliasTokens, parseBracket, isDbReference, parsePartition, consumePipe)
+	if table.IsA(KTable) && !table.ArgB("hints") {
+		alias := table.ArgE("alias")
+		if alias != nil && len(alias.ArgL("columns")) == 1 {
+			hint := alias.ArgL("columns")[0]
+			if hint.IsA(KIdentifier) && !hint.ArgB("quoted") && tsqlBareTableHints.Has(pyUpper(hint.Name())) {
+				allIds := true
+				for _, part := range table.Parts() {
+					if !part.IsA(KIdentifier) {
+						allIds = false
+						break
+					}
+				}
+				if allIds {
+					v := VarExpr(hint.Name())
+					v.AddComments(hint.PopComments(), false)
+					alias.Set("columns", nil)
+					if !alias.ArgB("this") {
+						table.AddComments(alias.PopComments(), false)
+						table.Set("alias", p.parseTableAlias(aliasTokens))
+					}
+					table.Set("hints", []*Expr{New(KWithTableHint, "expressions", []*Expr{v})})
+				}
+			}
+		}
+	}
+
+	return table
+}
+
 // tsqlParseAlterTableAlter mirrors TSQLParser._parse_alter_table_alter.
 func tsqlParseAlterTableAlter(p *Parser) *Expr {
 	expression := p.baseParseAlterTableAlter()
@@ -958,6 +1027,14 @@ func tsqlParseAlterTableAlter(p *Parser) *Expr {
 		if collation.IsA(KColumn) && collation.This().IsA(KIdentifier) {
 			identifier := collation.This()
 			collation.Set("this", New(KVar, "this", identifier.Name()))
+		}
+
+		if expression.ArgB("dtype") {
+			if p.matchPair(TK_NOT, TK_NULL) {
+				expression.Set("allow_null", false)
+			} else if p.match(TK_NULL) {
+				expression.Set("allow_null", true)
+			}
 		}
 	}
 

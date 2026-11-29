@@ -52,8 +52,8 @@ func (p *Parser) baseParseColumn() *Expr {
 	}
 
 	if column != nil {
-		if p.d.S.SUPPORTS_COLUMN_JOIN_MARKS {
-			column.Set("join_mark", p.match(TK_JOIN_MARKER))
+		if p.d.S.SUPPORTS_COLUMN_JOIN_MARKS && p.match(TK_JOIN_MARKER) {
+			column.Set("join_mark", true)
 		}
 		if p.s.COLON_IS_VARIANT_EXTRACT {
 			column = p.parseColonAsVariantExtract(column)
@@ -431,6 +431,8 @@ func (p *Parser) baseParsePrimary() *Expr {
 
 // _parse_field (parser.py L6949).
 func (p *Parser) parseField(anyToken bool, tokens *TokenSet, anonymousFunc bool) *Expr {
+	afterDot := p.s.SUPPORTS_DIGIT_PREFIXED_FIELD_NAMES && p.prev.Type == TK_DOT
+
 	var field *Expr
 	if anonymousFunc {
 		field = p.parseFunction(nil, anonymousFunc, true, anyToken)
@@ -443,10 +445,21 @@ func (p *Parser) parseField(anyToken bool, tokens *TokenSet, anonymousFunc bool)
 			field = p.parseFunction(nil, anonymousFunc, true, anyToken)
 		}
 	}
-	if field != nil {
-		return field
+	if field == nil {
+		field = p.parseIdVar(anyToken, tokens)
 	}
-	return p.parseIdVar(anyToken, tokens)
+
+	if afterDot && field.IsA(KLiteral) && field.IsNumber() {
+		name := field.Name()
+		if p.isConnected() && p.parseVar(true, nil, false) != nil {
+			name += p.prev.Text
+		}
+		quoted := New(KIdentifier, "this", name, "quoted", true)
+		quoted.updatePositionsFrom(field)
+		return quoted
+	}
+
+	return field
 }
 
 // _parse_function (parser.py L6966).
@@ -471,6 +484,16 @@ func (p *Parser) baseParseFunction(functions map[string]FuncBuilder, anonymous b
 // _parse_function_args (parser.py L6996).
 func (p *Parser) parseFunctionArgs(alias bool) []*Expr {
 	return p.parseCSV(func() *Expr { return p.parseLambda(alias) }, TK_COMMA)
+}
+
+// _parse_connector_function (parser.py L7654).
+func (p *Parser) parseConnectorFunction(op Kind) *Expr {
+	args := p.parseFunctionArgs(false)
+	if len(args) == 0 {
+		p.raiseError("Expected at least one argument", nil)
+	}
+	// Wrapped so the connector keeps its precedence in the parent context
+	return New(KParen, "this", genECombine(args, op, false, true))
 }
 
 // _parse_function_call (parser.py L6999).
@@ -574,8 +597,8 @@ func (p *Parser) baseParseFunctionCall(functions map[string]FuncBuilder, anonymo
 			fn, validateArgs := callFuncBuilder(function, args, p.d)
 
 			fn = p.validateExpression(fn, validateArgs)
-			if p.d.S.PRESERVE_ORIGINAL_NAMES {
-				fn.Meta()["name"] = this
+			if nameKey := p.d.S.ORIGINAL_NAME_META_KEY; nameKey != "" {
+				fn.Meta()[nameKey] = this
 			}
 
 			result = fn
@@ -634,7 +657,7 @@ func (p *Parser) kvToPropEq(expressions []*Expr, parseMap bool) []*Expr {
 				e = p.expression(New(KPropertyEQ, "this", this, "expression", e.Expression()))
 			}
 
-			if e.This().IsA(KColumn) {
+			if !parseMap && e.This().IsA(KColumn) {
 				e.This().Replace(e.This().This())
 			}
 		} else {
@@ -655,19 +678,32 @@ func (p *Parser) baseParseFunctionProperties() *Expr {
 	properties := []*Expr{}
 	for {
 		var prop any
+		var keyword string
 		if matchTextKeys(p, p.s.PROPERTY_PARSERS) {
-			prop = p.s.PROPERTY_PARSERS[upperText(p.prev)](p, propKwargs{})
+			keyword = upperText(p.prev)
+			prop = p.s.PROPERTY_PARSERS[keyword](p, propKwargs{})
 		} else if p.match(TK_DEFAULT) && matchTextKeys(p, p.s.PROPERTY_PARSERS) {
-			prop = p.s.PROPERTY_PARSERS[upperText(p.prev)](p, propKwargs{default_: true})
+			keyword = upperText(p.prev)
+			prop = p.s.PROPERTY_PARSERS[keyword](p, propKwargs{default_: true})
 		} else {
+			break
+		}
+		if prop == nil {
+			p.raiseError("Failed to parse property '"+keyword+"'", nil)
 			break
 		}
 		switch v := prop.(type) {
 		case *Expr:
-			if v != nil {
-				properties = append(properties, v)
+			if v == nil {
+				p.raiseError("Failed to parse property '"+keyword+"'", nil)
+				break
 			}
+			properties = append(properties, v)
 		case []*Expr:
+			if len(v) == 0 {
+				p.raiseError("Failed to parse property '"+keyword+"'", nil)
+				break
+			}
 			properties = append(properties, v...)
 		}
 	}
@@ -809,10 +845,11 @@ func (p *Parser) baseParseLambda(alias bool) *Expr {
 	var this *Expr
 
 	if p.match(TK_DISTINCT) {
-		this = p.expression(New(KDistinct, "expressions", p.parseCSV(p.parseDisjunction, TK_COMMA)))
+		exprs := p.parseCSV(func() *Expr { return p.parsePer(p.parseDisjunction()) }, TK_COMMA)
+		this = p.expression(New(KDistinct, "expressions", exprs))
 	} else {
 		p.match(TK_ALL) // ALL is the default/no-op aggregate modifier (SQL-92)
-		this = p.parseSelectOrExpression(alias)
+		this = p.parsePer(p.parseSelectOrExpression(alias))
 	}
 
 	return p.parseLimit(
@@ -833,7 +870,7 @@ func (p *Parser) parseSchema(this *Expr) *Expr {
 
 	// Disambiguate between schema and subquery/CTE, e.g. in INSERT INTO table (<expr>),
 	// expr can be of both types
-	if p.matchSet(p.s.SELECT_START_TOKENS) {
+	if p.matchSet(p.s.SELECT_START_TOKENS) || p.isTableQuery() {
 		p.retreat(index)
 		return this
 	}
@@ -848,6 +885,6 @@ func (p *Parser) parseSchema(this *Expr) *Expr {
 }
 
 // _parse_field_def (parser.py L7297).
-func (p *Parser) parseFieldDef() *Expr {
+func (p *Parser) baseParseFieldDef() *Expr {
 	return p.parseColumnDef(p.parseField(true, nil, false), true)
 }

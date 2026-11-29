@@ -2,11 +2,65 @@ package sqlengine
 
 import (
 	"fmt"
+	"maps"
+	"math/big"
+	"regexp"
+	"slices"
 )
 
 // Port of sqlglot/generators/bigquery.py (module-level helpers and BigQueryGenerator).
 
 var bigqueryDquotesEscapingJSONFunctions = []string{"JSON_QUERY", "JSON_VALUE", "JSON_QUERY_ARRAY"}
+
+// BigQuery's DATE_ADD, DATE_SUB, TIMESTAMP_TRUNC, TIMESTAMP_ADD and TIMESTAMP_SUB return their first
+// argument's type, as parentheses do
+var bigqueryFirstArgTyped = []Kind{
+	KParen,
+	KDateAdd,
+	KDateSub,
+	KTimestampTrunc,
+	KTimestampAdd,
+	KTimestampSub,
+}
+
+// Expressions BigQuery writes as a TIMESTAMP, e.g. AT TIME ZONE as TIMESTAMP(DATETIME(x, zone))
+var bigqueryTimestampTyped = append([]Kind{KAtTimeZone}, typingTIMESTAMP_EXPRESSIONS...)
+
+func bigqueryIsValueWindow(window *Expr) bool {
+	fn := window.This()
+	if fn.IsA(KIgnoreNulls, KRespectNulls) {
+		fn = fn.This()
+	}
+	return fn.IsA(KFirstValue, KLastValue, KNthValue)
+}
+
+func bigqueryNondefaultNullOrder(ordered *Expr) bool {
+	// BigQuery sorts NULLs first in ascending order and last in descending order.
+	return ordered.IsA(KOrdered) && ordered.ArgB("nulls_first") == ordered.ArgB("desc")
+}
+
+func bigqueryInlineValueWindowOrder(window, inherited *Expr) bool {
+	order := inherited.ArgE("order")
+	if order == nil {
+		order = window.ArgE("order")
+	}
+	spec := window.ArgE("spec")
+	if spec == nil {
+		spec = inherited.ArgE("spec")
+	}
+	if order == nil || !bigqueryIsValueWindow(window) {
+		return false
+	}
+	if spec != nil && pyUpper(spec.Text("kind")) != "RANGE" {
+		return false
+	}
+	for _, key := range order.Expressions() {
+		if bigqueryNondefaultNullOrder(key) {
+			return true
+		}
+	}
+	return false
+}
 
 // _derived_table_values_to_unnest.
 func bigqueryDerivedTableValuesToUnnest(g *Generator, expression *Expr) string {
@@ -212,6 +266,160 @@ func bigqueryArrayContainsSQL(g *Generator, expression *Expr) string {
 	return g.sql(New(KExists, "this", query))
 }
 
+func bigqueryWidenDecimal(expression *Expr) *Expr {
+	// NUMERIC holds at most 29 integer and 9 fractional digits, e.g. DECIMAL(38, 0) needs BIGNUMERIC
+	for node := range expression.FindAll(KDataType) {
+		if dhIsType(node, DT_DECIMAL) && len(node.Expressions()) > 0 {
+			params := node.Expressions()
+			precision := params[0].This()
+			scale := LiteralInt(0)
+			if len(params) > 1 {
+				scale = params[1].This()
+			}
+			if precision.IsInt() && scale.IsInt() {
+				pVal, ok1 := new(big.Int).SetString(precision.Name(), 10)
+				sVal, ok2 := new(big.Int).SetString(scale.Name(), 10)
+				if ok1 && ok2 {
+					intDigits := new(big.Int).Sub(pVal, sVal)
+					if intDigits.Cmp(big.NewInt(29)) > 0 || sVal.Cmp(big.NewInt(9)) > 0 {
+						node.Set("this", DT_BIGDECIMAL)
+					}
+				}
+			}
+		}
+	}
+	return expression
+}
+
+func bigqueryExtractPart(part string) GenFunc {
+	return func(g *Generator, e *Expr) string {
+		return g.sql(New(KExtract, "this", VarExpr(part), "expression", e.This()))
+	}
+}
+
+func bigqueryDayOfWeekIsoSQL(g *Generator, expression *Expr) string {
+	// DAYOFWEEK is Sunday=1..Saturday=7, ISO is Monday=1..Sunday=7
+	extract := New(KExtract, "this", VarExpr("DAYOFWEEK"), "expression", expression.This())
+	mod := New(KMod, "this", dhBinop(KAdd, extract, LiteralInt(5)), "expression", LiteralInt(7))
+	return g.sql(ParenExpr(dhBinop(KAdd, mod, LiteralInt(1)), false))
+}
+
+func bigqueryArrayAggFoldSQL(g *Generator, expression *Expr) string {
+	distinct := false
+	ignoreNulls := false
+	var sort *Expr
+	agg := expression
+	for agg.IsA(KArrayDistinct, KArraySort) && !agg.ArgB("expression") {
+		if agg.IsA(KArrayDistinct) {
+			distinct = true
+			if agg.HasArgKey("check_null") {
+				if b, ok := agg.Arg("check_null").(bool); ok && !b {
+					ignoreNulls = true
+				}
+			}
+		} else if sort == nil {
+			sort = agg
+		}
+		agg = agg.This()
+	}
+
+	var asc, hasNF, nf, ok bool
+	if sort != nil {
+		asc, hasNF, nf, ok = arraySortOrder(sort)
+	}
+
+	var condition *Expr
+	if agg.IsA(KFilter) {
+		condition = agg.Expression().This()
+		agg = agg.This()
+	}
+
+	// An ARRAY_AGG with its own ORDER BY or LIMIT can't take another
+	if !agg.IsA(KArrayAgg) || agg.This().IsA(KOrder, KLimit) || (sort != nil && !ok) {
+		g.unsupported(expression.Kind().SQLName() + " is only supported on an ARRAY_AGG without ORDER BY or LIMIT and with a literal order")
+		return g.fn(expression.Kind().SQLName(), expression.Arg("this"), expression.Arg("expression"))
+	}
+
+	value := agg.This()
+	if value.IsA(KDistinct) {
+		distinct = true
+		value = value.Expressions()[0]
+	}
+	var keptNulls *Expr
+	if condition != nil {
+		if !ignoreNulls && !agg.ArgB("nulls_excluded") {
+			// A kept NULL contributes [NULL], a kept value contributes [], and a rejected row
+			// contributes no array. ARRAY_CONCAT_AGG returns NULL when no rows qualify.
+			nulls := New(KIf,
+				"this", New(KIs, "this", value, "expression", Null()),
+				"true", ArrayExpr([]*Expr{value.Copy()}, true),
+				"false", ArrayExpr(nil, false),
+			)
+			keptNulls = New(KArrayConcatAgg, "this", New(KIf, "this", condition.Copy(), "true", nulls, "false", Null()))
+			if distinct {
+				keptNulls = dhFunc("ARRAY_SLICE", keptNulls, 0, 0)
+			}
+		}
+
+		// With DISTINCT, BigQuery only orders by the aggregated value, so the keys take the IF too
+		value = New(KIf, "this", condition, "true", value, "false", Null())
+		agg.Set("nulls_excluded", nil)
+	}
+
+	folded := value
+	if distinct {
+		folded = New(KDistinct, "expressions", []*Expr{value})
+	}
+	nullsFirst := false
+	if sort != nil {
+		if hasNF {
+			nullsFirst = nf
+		} else {
+			nullsFirst = asc
+		}
+		var descV any
+		if !asc {
+			descV = true
+		}
+		keys := []*Expr{New(KOrdered, "this", value.Copy(), "desc", descV, "nulls_first", asc)}
+
+		// Aggregate ORDER BY only puts NULLs first when ascending, so other placements need a key
+		if !ignoreNulls && condition == nil && nullsFirst != asc {
+			if distinct {
+				g.unsupported("ARRAY_AGG(DISTINCT) only puts NULLs first when ascending")
+			} else {
+				isNull := New(KIs, "this", value.Copy(), "expression", Null())
+				var nfDescV any
+				if nullsFirst {
+					nfDescV = true
+				}
+				keys = append([]*Expr{New(KOrdered, "this", isNull, "desc", nfDescV, "nulls_first", !nullsFirst)}, keys...)
+			}
+		}
+		folded = New(KOrder, "this", folded, "expressions", keys)
+	}
+	agg.Set("this", folded)
+	if ignoreNulls || condition != nil {
+		agg = dhFunc("COALESCE", New(KIgnoreNulls, "this", agg), ArrayExpr(nil, false))
+	}
+	if ignoreNulls {
+		// All-NULL input yields [], but an empty input still yields NULL.
+		var rows *Expr
+		if condition != nil {
+			rows = New(KCountIf, "this", condition.Copy())
+		} else {
+			rows = New(KCount, "this", New(KStar))
+		}
+		agg = New(KIf, "this", dhBinop(KEQ, rows, LiteralInt(0)), "true", Null(), "false", agg)
+	} else if keptNulls != nil {
+		if nullsFirst {
+			return g.fn("ARRAY_CONCAT", keptNulls, agg)
+		}
+		return g.fn("ARRAY_CONCAT", agg, keptNulls)
+	}
+	return g.sql(agg)
+}
+
 // _ts_or_ds_add_sql.
 func bigqueryTsOrDsAddSQL(g *Generator, expression *Expr) string {
 	return dateAddIntervalSQL("DATE", "ADD")(g, tsOrDsAddCast(expression))
@@ -287,11 +495,7 @@ func bigqueryLevenshteinSQL(g *Generator, expression *Expr) string {
 
 // _json_extract_sql.
 func bigqueryJSONExtractSQL(g *Generator, expression *Expr) string {
-	name, _ := expression.MetaGet("name").(string)
-	if name == "" {
-		name = expression.Kind().SQLName()
-	}
-	upper := pyUpper(name)
+	upper := pyUpper(g.functionName(expression))
 
 	dquoteEscaping := false
 	for _, f := range bigqueryDquotesEscapingJSONFunctions {
@@ -327,6 +531,8 @@ func customizeBigQueryGenerator(d *Dialect) {
 	T[KArgMin] = argMaxOrMinNoCount("MIN_BY")
 	T[KArray] = inlineArrayUnlessQuery
 	T[KArrayContains] = bigqueryArrayContainsSQL
+	T[KArrayDistinct] = bigqueryArrayAggFoldSQL
+	T[KArraySort] = bigqueryArrayAggFoldSQL
 	T[KArrayFilter] = filterArrayUsingUnnest
 	T[KArrayRemove] = filterArrayUsingUnnest
 	T[KBitwiseAndAgg] = renameFunc("BIT_AND")
@@ -334,7 +540,8 @@ func customizeBigQueryGenerator(d *Dialect) {
 	T[KBitwiseXorAgg] = renameFunc("BIT_XOR")
 	T[KBitwiseCount] = renameFunc("BIT_COUNT")
 	T[KByteLength] = renameFunc("BYTE_LENGTH")
-	T[KCast] = transformPreprocess([]func(*Expr) *Expr{transformRemovePrecisionParameterizedTypes}, nil)
+	T[KCast] = transformPreprocess([]func(*Expr) *Expr{bigqueryWidenDecimal, transformRemovePrecisionParameterizedTypes}, nil)
+	T[KTryCast] = transformPreprocess([]func(*Expr) *Expr{bigqueryWidenDecimal, transformRemovePrecisionParameterizedTypes}, nil)
 	T[KCollateProperty] = func(g *Generator, e *Expr) string {
 		if e.ArgB("default") {
 			return "DEFAULT COLLATE " + g.sqlKey(e, "this")
@@ -345,16 +552,19 @@ func customizeBigQueryGenerator(d *Dialect) {
 	T[KCountIf] = renameFunc("COUNTIF")
 	T[KCreate] = bigqueryCreateSQL
 	T[KCTE] = transformPreprocess([]func(*Expr) *Expr{bigqueryPushdownCTEColumnNames}, nil)
-	T[KDateAdd] = dateAddIntervalSQL("DATE", "ADD")
 	T[KDateDiff] = func(g *Generator, e *Expr) string {
 		return g.fn("DATE_DIFF", e.Arg("this"), e.Arg("expression"), unitToVar(e, "DAY"))
 	}
 	T[KDateFromParts] = renameFunc("DATE")
 	T[KDateStrToDate] = datestrtodateSQL
-	T[KDateSub] = dateAddIntervalSQL("DATE", "SUB")
 	T[KDatetimeAdd] = dateAddIntervalSQL("DATETIME", "ADD")
 	T[KDatetimeSub] = dateAddIntervalSQL("DATETIME", "SUB")
 	T[KDateFromUnixDate] = renameFunc("DATE_FROM_UNIX_DATE")
+	T[KDay] = bigqueryExtractPart("DAY")
+	T[KDayOfMonth] = bigqueryExtractPart("DAY")
+	T[KDayOfWeekIso] = bigqueryDayOfWeekIsoSQL
+	T[KDayOfYear] = bigqueryExtractPart("DAYOFYEAR")
+	T[KFilter] = noFilterSQL
 	T[KFromTimeZone] = func(g *Generator, e *Expr) string {
 		return g.fn("DATETIME", g.fn("TIMESTAMP", e.This(), e.Arg("zone")), "'UTC'")
 	}
@@ -366,6 +576,7 @@ func customizeBigQueryGenerator(d *Dialect) {
 		return g.fn("UPPER", g.fn("TO_HEX", g.sqlKey(e, "this")))
 	}
 	T[KHexString] = func(g *Generator, e *Expr) string { return g.hexstringSQL(e, "FROM_HEX") }
+	T[KHour] = bigqueryExtractPart("HOUR")
 	T[KIf] = ifSQL("IF", "NULL")
 	T[KILike] = noIlikeSQL
 	T[KIntDiv] = renameFunc("DIV")
@@ -388,6 +599,7 @@ func customizeBigQueryGenerator(d *Dialect) {
 	T[KMD5] = func(g *Generator, e *Expr) string { return g.fn("TO_HEX", g.fn("MD5", e.This())) }
 	T[KMD5Digest] = renameFunc("MD5")
 	T[KMin] = minOrLeast
+	T[KMonth] = bigqueryExtractPart("MONTH")
 	T[KNormalize] = func(g *Generator, e *Expr) string {
 		name := "NORMALIZE"
 		if e.ArgB("is_casefold") {
@@ -396,6 +608,7 @@ func customizeBigQueryGenerator(d *Dialect) {
 		return g.fn(name, e.Arg("this"), e.Arg("form"))
 	}
 	T[KPartitionedByProperty] = func(g *Generator, e *Expr) string { return "PARTITION BY " + g.sqlKey(e, "this") }
+	T[KQuarter] = bigqueryExtractPart("QUARTER")
 	T[KRegexpExtract] = func(g *Generator, e *Expr) string {
 		return g.fn("REGEXP_EXTRACT", e.Arg("this"), e.Arg("expression"), e.Arg("position"), e.Arg("occurrence"))
 	}
@@ -418,6 +631,9 @@ func customizeBigQueryGenerator(d *Dialect) {
 		transformUnqualifyUnnest,
 		transformEliminateDistinctOn,
 		bigqueryAliasOrderedGroup,
+		func(e *Expr) *Expr {
+			return transformEliminateWindowClauseOpts(e, bigqueryInlineValueWindowOrder)
+		},
 		transformEliminateSemiAndAntiJoins,
 	}, nil)
 	T[KSHA] = renameFunc("SHA1")
@@ -443,7 +659,9 @@ func customizeBigQueryGenerator(d *Dialect) {
 	T[KTimestampFromParts] = renameFunc("DATETIME")
 	T[KTimeSub] = dateAddIntervalSQL("TIME", "SUB")
 	T[KTimestampAdd] = dateAddIntervalSQL("TIMESTAMP", "ADD")
-	T[KTimestampDiff] = renameFunc("TIMESTAMP_DIFF")
+	T[KTimestampDiff] = func(g *Generator, e *Expr) string {
+		return g.fn("TIMESTAMP_DIFF", e.Arg("this"), e.Arg("expression"), e.Arg("unit"))
+	}
 	T[KTimestampSub] = dateAddIntervalSQL("TIMESTAMP", "SUB")
 	T[KTimeStrToTime] = func(g *Generator, e *Expr) string { return timestrtotimeSQL(g, e, false) }
 	T[KTransaction] = func(g *Generator, e *Expr) string { return "BEGIN TRANSACTION" }
@@ -458,6 +676,8 @@ func customizeBigQueryGenerator(d *Dialect) {
 	T[KUuid] = func(g *Generator, e *Expr) string { return "GENERATE_UUID()" }
 	T[KValues] = bigqueryDerivedTableValuesToUnnest
 	T[KVariancePop] = renameFunc("VAR_POP")
+	T[KWeekOfYear] = bigqueryExtractPart("ISOWEEK")
+	T[KYear] = bigqueryExtractPart("YEAR")
 	T[KSafeDivide] = renameFunc("SAFE_DIVIDE")
 
 	// WINDOW comes after QUALIFY
@@ -470,12 +690,28 @@ func customizeBigQueryGenerator(d *Dialect) {
 	G.AFTER_HAVING_MODIFIER_TRANSFORMS = ahm
 	G.AFTER_HAVING_MODIFIER_TRANSFORMS_KEYS = []string{"qualify", "windows"}
 
+	G.h.init = func(g *Generator) {
+		g.escapedIdentifierEnd = "\\`"
+		if g.identifierEscapedSequences == nil {
+			g.identifierEscapedSequences = maps.Clone(g.d.S.ESCAPED_SEQUENCES)
+		} else {
+			maps.Copy(g.identifierEscapedSequences, g.d.S.ESCAPED_SEQUENCES)
+		}
+	}
+
 	// Dialect-only <key>_sql methods
+	G.methods[KFromBase] = bigqueryFrombaseSQL
+	G.methods[KApproxQuantile] = bigqueryApproxquantileSQL
+	G.methods[KWeekStart] = bigqueryWeekstartSQL
+	G.methods[KDateSub] = bigqueryDatesubSQL
 	G.methods[KDateTrunc] = bigqueryDatetruncSQL
 	G.methods[KTimeToStr] = bigqueryTimetostrSQL
 	G.methods[KContains] = bigqueryContainsSQL
+	G.methods[KEscape] = bigqueryEscapeSQL
+	G.methods[KOrdered] = bigqueryOrderedSQL
 
 	// Method overrides
+	G.h.dateaddSQL = bigqueryDateaddSQL
 	G.h.modSQL = bigqueryModSQL
 	G.h.columnParts = bigqueryColumnParts
 	G.h.tableParts = bigqueryTableParts
@@ -485,13 +721,130 @@ func customizeBigQueryGenerator(d *Dialect) {
 	G.h.bracketSQL = bigqueryBracketSQL
 	G.h.inUnnestOp = bigqueryInUnnestOp
 	G.h.versionSQL = bigqueryVersionSQL
+	G.h.parsejsonSQL = bigqueryParsejsonSQL
 	G.h.castSQL = bigqueryCastSQL
 	G.h.clusterpropertySQL = bigqueryClusterpropertySQL
+	G.h.nativeDayofweekSQL = bigqueryNativeDayofweekSQL
+}
+
+func bigqueryFrombaseSQL(g *Generator, expression *Expr) string {
+	// Hex is the only base BigQuery can cast from, and the sign goes before the prefix, e.g. -0xff
+	if expression.Expression().Name() != "16" {
+		g.unsupported("FROM_BASE is only supported for base 16")
+		return g.functionFallbackSQL(expression)
+	}
+	prefixed := New(
+		KRegexpReplace,
+		"this", expression.This(),
+		"expression", LiteralString("^([+-]?)"),
+		"replacement", LiteralString("\\10x"),
+	)
+	return g.sql(CastExpr(prefixed, DT_BIGINT, false, nil))
+}
+
+func bigqueryApproxquantileSQL(g *Generator, expression *Expr) string {
+	node := expression
+	for node.Parent() != nil && !node.Parent().IsA(KWindow, KAggFunc, KSelect) {
+		node = node.Parent()
+	}
+	if node.Parent().IsA(KWindow) && node.ArgKey() == "this" {
+		g.unsupported("APPROX_QUANTILES does not support window functions")
+		return g.functionFallbackSQL(expression)
+	}
+
+	// The k/n quantile is APPROX_QUANTILES(x, n)[k], e.g. 0.95 -> n = 20, k = 19. n is at most
+	// 100,000, so the quantile has at most 5 decimal places, and Decimal comparisons are exact
+	quantile := expression.ArgE("quantile")
+	weight := expression.ArgE("weight")
+	var rat *big.Rat
+	if quantile != nil && quantile.IsNumber() {
+		r, ok := new(big.Rat).SetString(chunkDPyNumberStr(quantile))
+		if ok {
+			rat = r
+		}
+	}
+	weightInvalid := false
+	if weight != nil {
+		if !weight.IsNumber() {
+			weightInvalid = true
+		} else {
+			wr, ok := new(big.Rat).SetString(chunkDPyNumberStr(weight))
+			weightInvalid = !ok || wr.Cmp(big.NewRat(1, 1)) != 0
+		}
+	}
+	validRange := false
+	if rat != nil {
+		inBounds := rat.Sign() >= 0 && rat.Cmp(big.NewRat(1, 1)) <= 0
+		scaled := new(big.Rat).Mul(rat, big.NewRat(100000, 1))
+		validRange = inBounds && scaled.IsInt()
+	}
+	if !validRange || weightInvalid {
+		g.unsupported("APPROX_QUANTILE needs a literal quantile and no weight")
+		return g.functionFallbackSQL(expression)
+	}
+
+	quantiles := New(KAnonymous, "this", "APPROX_QUANTILES", "expressions", []*Expr{
+		expression.This(),
+		LiteralNumber(rat.Denom().String()),
+	})
+	return g.sql(New(KBracket, "this", quantiles, "expressions", []*Expr{LiteralNumber(rat.Num().String())}))
+}
+
+func bigqueryWeekstartSQL(g *Generator, expression *Expr) string {
+	if pyUpper(expression.This().Name()) == "SUNDAY" {
+		// BigQuery specific optimization since WEEK(SUNDAY) == WEEK
+		return "WEEK"
+	}
+	return g.fn("WEEK", expression.This())
+}
+
+func bigqueryDateaddSQL(g *Generator, expression *Expr) string {
+	kind := "ADD"
+	if expression.IsA(KDateSub) {
+		kind = "SUB"
+	}
+	this := expression.This()
+	if slices.Contains([]string{"WEEK", "MONTH", "QUARTER", "YEAR"}, expression.Text("unit")) {
+		node := this
+		for node.IsA(bigqueryFirstArgTyped...) {
+			node = node.This()
+		}
+		// TIME_STR_TO_TIME is written as CAST(x AS DATETIME) without a zone, whatever its type
+		isTS := false
+		if node.IsA(KTimeStrToTime) {
+			isTS = node.ArgB("zone")
+		} else {
+			isTS = node.IsA(bigqueryTimestampTyped...) || dhIsType(node, DT_TIMESTAMPTZ)
+		}
+		if isTS {
+			// TIMESTAMP arithmetic only takes units up to DAY, so use the UTC DATETIME instead
+			opKind := KDatetimeAdd
+			if kind == "SUB" {
+				opKind = KDatetimeSub
+			}
+			shifted := New(
+				opKind,
+				"this", New(KTsOrDsToDatetime, "this", this),
+				"expression", expression.Expression(),
+				"unit", expression.Arg("unit"),
+			)
+			return g.fn("TIMESTAMP", shifted)
+		}
+	}
+	return dateAddIntervalSQL("DATE", kind)(g, expression)
+}
+
+func bigqueryDatesubSQL(g *Generator, expression *Expr) string {
+	return bigqueryDateaddSQL(g, expression)
 }
 
 // datetrunc_sql.
 func bigqueryDatetruncSQL(g *Generator, expression *Expr) string {
+	g.warnUnsupportedArg(expression, "century_from_zero", "")
 	unit := expression.ArgE("unit")
+	if unit.IsString() && (pyUpper(unit.Name()) == "WEEK_OF_MONTH" || pyUpper(unit.Name()) == "WEEK_OF_YEAR") {
+		g.unsupported("Unexpected interval unit: " + unit.Name())
+	}
 	var unitSQL string
 	if unit.IsString() {
 		unitSQL = unit.Name()
@@ -503,6 +856,7 @@ func bigqueryDatetruncSQL(g *Generator, expression *Expr) string {
 
 // mod_sql.
 func bigqueryModSQL(g *Generator, expression *Expr) string {
+	g.nullifZeroDivisor(expression)
 	this := expression.This()
 	expr := expression.Expression()
 	if this.IsA(KParen) {
@@ -584,6 +938,41 @@ func bigqueryEqSQL(g *Generator, expression *Expr) string {
 	return g.binary(expression, "=")
 }
 
+// escape_sql.
+func bigqueryEscapeSQL(g *Generator, expression *Expr) string {
+	// BigQuery's LIKE has no ESCAPE clause and always escapes with a backslash, so a literal
+	// pattern is rewritten to backslash escapes. UPPER/LOWER around it can't change a
+	// caseless escape character, e.g. ^, so those patterns are rewritten too.
+	like := expression.This().Copy()
+	char := expression.Expression().Name()
+	pattern := like.Expression()
+	if pattern.IsA(KUpper, KLower) && pyUpper(char) == pyLower(char) {
+		pattern = pattern.This()
+	}
+	e := regexp.QuoteMeta(char)
+	fullRE := regexp.MustCompile(`\A(?:[^` + e + `]|` + e + `[%_` + e + `])*\z`)
+	if !like.IsA(KLike) || !expression.Expression().IsString() || len([]rune(char)) != 1 ||
+		!pattern.IsString() || !fullRE.MatchString(pattern.Name()) {
+		return g.escapeSQL(expression)
+	}
+
+	// Escaped %, _ and backslash, and unescaped backslash, get a backslash
+	subRE := regexp.MustCompile(e + `[%_` + e + `]|\\`)
+	replaced := subRE.ReplaceAllStringFunc(pattern.Name(), func(m string) string {
+		last := m[len(m)-1:]
+		if last == "%" || last == "_" || last == "\\" {
+			return "\\" + last
+		}
+		return last
+	})
+	pattern.Set("this", replaced)
+	return g.sql(like)
+}
+
+func bigqueryNativeDayofweekSQL(g *Generator, expression *Expr) string {
+	return g.sql(New(KExtract, "this", VarExpr("DAYOFWEEK"), "expression", expression.This()))
+}
+
 // attimezone_sql.
 func bigqueryAttimezoneSQL(g *Generator, expression *Expr) string {
 	parent := expression.Parent()
@@ -591,8 +980,14 @@ func bigqueryAttimezoneSQL(g *Generator, expression *Expr) string {
 	// BigQuery allows CAST(.. AS {STRING|TIMESTAMP} [FORMAT <fmt> [AT TIME ZONE <tz>]]).
 	// Only the TIMESTAMP one should use the below conversion, when AT TIME ZONE is included.
 	if !parent.IsA(KCast) || !DataTypeIsType(parent.ArgE("to"), []any{"text"}, false) {
+		this := expression.This()
+		if expression.ArgB("session_zone") {
+			// DATETIME(<ts>, <zone>) only accepts a TIMESTAMP and BigQuery reads a DATETIME
+			// cast to TIMESTAMP as UTC, so this assumes the source session time zone is UTC
+			this = CastExpr(this, DT_TIMESTAMPTZ, true, nil)
+		}
 		return g.fn(
-			"TIMESTAMP", g.fn("DATETIME", expression.This(), expression.Arg("zone")),
+			"TIMESTAMP", g.fn("DATETIME", this, expression.Arg("zone")),
 		)
 	}
 
@@ -679,6 +1074,14 @@ func bigqueryContainsSQL(g *Generator, expression *Expr) string {
 	return g.fn("CONTAINS_SUBSTR", this, expr, expression.Arg("json_scope"))
 }
 
+// parsejson_sql.
+func bigqueryParsejsonSQL(g *Generator, expression *Expr) string {
+	if expression.ArgB("is_literal") {
+		return "JSON " + g.sqlKey(expression, "this")
+	}
+	return g.baseParsejsonSQL(expression)
+}
+
 // cast_sql.
 func bigqueryCastSQL(g *Generator, expression *Expr, safePrefix string) string {
 	this := expression.This()
@@ -694,6 +1097,63 @@ func bigqueryCastSQL(g *Generator, expression *Expr, safePrefix string) string {
 	}
 
 	return g.baseCastSQL(expression, safePrefix)
+}
+
+// ordered_sql.
+func bigqueryOrderedSQL(g *Generator, expression *Expr) string {
+	order := expression.Parent()
+	var window *Expr
+	if order.IsA(KOrder) {
+		window = order.Parent()
+	}
+	if !window.IsA(KWindow) || !bigqueryNondefaultNullOrder(expression) {
+		return g.orderedSQL(expression)
+	}
+
+	// A WINDOW definition can be used with different functions and frames.
+	if window.This().IsA(KIdentifier) {
+		return g.orderedSQL(expression.Copy())
+	}
+
+	spec := window.ArgE("spec")
+	if !bigqueryIsValueWindow(window) || (spec != nil && pyUpper(spec.Text("kind")) != "RANGE") {
+		return g.orderedSQL(expression)
+	}
+
+	key := expression.This()
+	needsNullKey := true
+	for _, p := range window.ArgL("partition_by") {
+		if p.Equal(key) {
+			needsNullKey = false
+			break
+		}
+	}
+	if spec != nil && (spec.ArgE("start") != nil || spec.ArgE("end") != nil) {
+		// An offset RANGE allows only one key. With finite bounds, NULL keys can
+		// only frame other NULLs, so their position relative to non-NULLs is immaterial.
+		if needsNullKey && (pyUpper(spec.Text("start")) == "UNBOUNDED" || pyUpper(spec.Text("end")) == "UNBOUNDED") {
+			return g.orderedSQL(expression)
+		}
+		needsNullKey = false
+	}
+
+	desc := expression.ArgB("desc")
+	expression = expression.Copy()
+	expression.Set("nulls_first", !desc)
+	sql := g.orderedSQL(expression)
+	if !needsNullKey {
+		return sql
+	}
+
+	if key.IsA(KNot, KPredicate) {
+		key = ParenExpr(key, true)
+	}
+	isNull := New(KIs, "this", key, "expression", Null())
+	descSuffix := ""
+	if desc {
+		descSuffix = " DESC"
+	}
+	return g.sql(isNull) + descSuffix + ", " + sql
 }
 
 // clusterproperty_sql.

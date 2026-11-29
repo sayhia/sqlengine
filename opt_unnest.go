@@ -456,11 +456,5 @@ func usAssertBinary(k Kind) {
 
 // optSQBinop mirrors Expr._binop(klass, other) for an expression `other` (used by .is_(), .eq()).
 func optSQBinop(this *Expr, kind Kind, other *Expr) *Expr {
-	t := this.Copy()
-	o := other.Copy()
-	if !t.IsA(kind) && !o.IsA(kind) {
-		t = wrapIfKind(t, KBinary)
-		o = wrapIfKind(o, KBinary)
-	}
-	return New(kind, "this", t, "expression", o)
+	return exprBinop(kind, this, other)
 }

@@ -4,11 +4,13 @@ package sqlengine
 
 import (
 	"fmt"
+	"math/big"
 	"regexp"
+	"strings"
 )
 
 // dateadd_sql (generator.py L5170).
-func (g *Generator) dateaddSQL(expression *Expr) string {
+func (g *Generator) baseDateaddSQL(expression *Expr) string {
 	return g.fn(
 		"DATE_ADD",
 		expression.Arg("this"),
@@ -17,7 +19,40 @@ func (g *Generator) dateaddSQL(expression *Expr) string {
 	)
 }
 
-// arrayany_sql (generator.py L5180).
+// arrayinsert_sql (generator.py L5700).
+func (g *Generator) baseArrayinsertSQL(expression *Expr, indexOffset int) string {
+	this := expression.This()
+	position := expression.ArgE("position")
+	off := 0
+	if v, ok := expression.Arg("offset").(int); ok {
+		off = v
+	}
+	offset := indexOffset - off
+	if offset != 0 {
+		if position != nil && position.IsInt() {
+			if flt, isInt := position.toPyNumber(); flt != nil && isInt {
+				value, _ := flt.Int(nil)
+				zero := big.NewInt(0)
+				minusOne := big.NewInt(-1)
+				if value.Cmp(zero) >= 0 {
+					position = New(KLiteral, "this", new(big.Int).Add(value, big.NewInt(int64(offset))).String(), "is_string", false)
+				} else if offset < 0 && value.Cmp(minusOne) == 0 {
+					// 1-based -1 appends, which a 0-based position can only express as the size
+					position = New(KArraySize, "this", this.Copy())
+				} else {
+					// Negative positions count from the end, so they shift in the opposite
+					// direction, e.g. 0-based -1 (before the last element) is 1-based -2
+					position = New(KLiteral, "this", new(big.Int).Sub(value, big.NewInt(int64(offset))).String(), "is_string", false)
+				}
+			}
+		} else {
+			g.unsupported("ARRAY_INSERT position can only be converted if it's a literal")
+		}
+	}
+	return g.fn("ARRAY_INSERT", this, position, expression.Arg("expression"))
+}
+
+// arrayany_sql (generator.py L5777).
 func (g *Generator) arrayanySQL(expression *Expr) string {
 	if g.s.CAN_IMPLEMENT_ARRAY_ANY {
 		filtered := New(KArrayFilter, "this", expression.This(), "expression", expression.Expression())
@@ -175,13 +210,6 @@ func (g *Generator) baseJsonpathkeySQL(expression *Expr) string {
 
 	this = g.jsonPathPart(this)
 
-	if quoted && g.s.QUOTE_JSON_PATH {
-		// The whole path is rendered as a single quoted string literal, so the bracketed key
-		// (which may itself contain backslash-escaped quotes, e.g. ["x \"y\"z"]) must be
-		// escaped again for the outer string literal (-> ["x \\"y\\"z"]).
-		this = g.escapeStr(this, true, "", "", false)
-	}
-
 	if g.quoteJSONPathKeyUsingBrackets && g.s.JSON_PATH_BRACKETED_KEY_SUPPORTED {
 		return "[" + this + "]"
 	}
@@ -220,7 +248,7 @@ func (g *Generator) embedIgnoreNulls(expression *Expr, text string) string {
 			// (stable sort by: HavingMax < Order < Limit)
 			var mod *Expr
 			modRank := 3
-			for x := range expression.FindAll(KHavingMax, KOrder, KLimit) {
+			for x := range FindAllInScope(expression, KHavingMax, KOrder, KLimit) {
 				rank := 2
 				if x.IsA(KHavingMax) {
 					rank = 0
@@ -414,10 +442,12 @@ func (g *Generator) maskingpolicycolumnconstraintSQL(expression *Expr) string {
 	return "MASKING POLICY " + this + expressions
 }
 
-// gapfill_sql (generator.py L5456).
+// gapfill_sql (generator.py L5996).
 func (g *Generator) gapfillSQL(expression *Expr) string {
 	this := g.sqlKey(expression, "this")
-	this = "TABLE " + this
+	if expression.This().IsA(KTable) {
+		this = "TABLE " + this
+	}
 	args := []any{this}
 	for _, k := range expression.ArgKeys() {
 		if k != "this" {
@@ -635,12 +665,26 @@ func (g *Generator) conditionalinsertSQL(expression *Expr) string {
 	return condition + insert
 }
 
-// multitableinserts_sql (generator.py L5583).
+// multitableinserts_sql (generator.py L6124).
 func (g *Generator) multitableinsertsSQL(expression *Expr) string {
 	kind := g.sqlKey(expression, "kind")
-	expressions := g.seg(g.expressions(expression, exprsOpts{sep: strp2(" ")}))
-	res := "INSERT " + kind + expressions + g.seg(g.sqlKey(expression, "source"))
-	return res
+	source := g.sqlKey(expression, "source")
+
+	var sql string
+	if kind != "" {
+		expressions := g.seg(g.expressions(expression, exprsOpts{sep: strp2(" ")}))
+		sql = "INSERT " + kind + expressions + g.seg(source)
+	} else {
+		// If kind isn't present, we have Hive's FROM-first form:
+		// FROM x INSERT ... SELECT ... [INSERT ... SELECT ...]
+		exprs := expression.Expressions()
+		parts := make([]string, len(exprs))
+		for i, e := range exprs {
+			parts[i] = g.sql(e)
+		}
+		sql = "FROM " + source + g.seg(strings.Join(parts, g.sep1()))
+	}
+	return g.prependCtes(expression, sql)
 }
 
 // oncondition_sql (generator.py L5589).
@@ -732,10 +776,26 @@ func (g *Generator) addArrayaggNullFilter(arrayAggSQL string, arrayAggExpr *Expr
 	return arrayAggSQL
 }
 
-// arrayagg_sql (generator.py L5675).
+// min_sql (generator.py L6224).
+func (g *Generator) minSQL(expression *Expr) string {
+	g.warnUnsupportedArg(expression, "count", "")
+	return g.functionFallbackSQL(expression)
+}
+
+// max_sql (generator.py L6228).
+func (g *Generator) maxSQL(expression *Expr) string {
+	g.warnUnsupportedArg(expression, "count", "")
+	return g.functionFallbackSQL(expression)
+}
+
+// arrayagg_sql (generator.py L6232).
 func (g *Generator) baseArrayaggSQL(expression *Expr) string {
 	arrayAgg := g.functionFallbackSQL(expression)
-	return g.addArrayaggNullFilter(arrayAgg, expression, expression.This())
+	columnExpr := expression.This()
+	if columnExpr.IsA(KOrder) {
+		columnExpr = columnExpr.This()
+	}
+	return g.addArrayaggNullFilter(arrayAgg, expression, columnExpr)
 }
 
 // ---------------------------------------------------------------------------
@@ -770,13 +830,7 @@ func genEWrap(e *Expr, kind Kind) *Expr {
 // genEBinop mirrors Expr._binop(klass, other) where other is already an expression
 // (convert(other, copy=True) copies it).
 func genEBinop(kind Kind, self *Expr, other *Expr) *Expr {
-	this := self.Copy()
-	o := other.Copy()
-	if !this.IsA(kind) && !o.IsA(kind) {
-		this = genEWrap(this, KBinary)
-		o = genEWrap(o, KBinary)
-	}
-	return New(kind, "this", this, "expression", o)
+	return exprBinop(kind, self, other)
 }
 
 // genECombine mirrors expressions.core._combine (used by and_ / or_ / Expr.and_ / Expr.or_).

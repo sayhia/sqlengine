@@ -52,6 +52,10 @@ func (g *Generator) insertSQL(expression *Expr) string {
 	if where != "" {
 		where = g.sep1() + "REPLACE WHERE " + where
 	}
+	using := g.expressions(expression, exprsOpts{key: "using", flat: true})
+	if using != "" {
+		using = g.sep1() + "REPLACE USING (" + using + ")"
+	}
 	expressionSQL := g.sep1() + g.sqlKey(expression, "expression")
 	onConflict := g.sqlKey(expression, "conflict")
 	if onConflict != "" {
@@ -87,7 +91,7 @@ func (g *Generator) insertSQL(expression *Expr) string {
 		source = "TABLE " + source
 	}
 
-	sql := "INSERT" + hint + alternative + ignore + this + stored + byName + exists + partitionBy + settings + where + expressionSQL + source
+	sql := "INSERT" + hint + alternative + ignore + this + stored + byName + exists + partitionBy + settings + where + using + expressionSQL + source
 	return g.prependCtes(expression, sql)
 }
 
@@ -318,12 +322,22 @@ func (g *Generator) baseTableSQL(expression *Expr, sep string) string {
 	return only + table + changes + partition + fileFormat + preAlias + alias + indexed + hints + pivots + postAlias + joins + laterals + ordinality
 }
 
-// tablefromrows_sql (generator.py L2449).
+// tableargument_sql (generator.py L2671).
+func (g *Generator) tableargumentSQL(expression *Expr) string {
+	table := expression.This()
+	return "TABLE " + g.maybeComment(g.tableParts(table), table)
+}
+
+// tablefromrows_sql (generator.py L2675).
 func (g *Generator) baseTablefromrowsSQL(expression *Expr) string {
 	table := g.fn("TABLE", expression.Arg("this"))
 	alias := g.sqlKey(expression, "alias")
 	if alias != "" {
-		alias = " AS " + alias
+		if g.s.PIVOT_ALIAS_WITH_AS {
+			alias = " AS " + alias
+		} else {
+			alias = " " + alias
+		}
 	}
 	sample := g.sqlKey(expression, "sample")
 	pivots := g.expressions(expression, exprsOpts{key: "pivots", sep: strp2(""), flat: true})
@@ -331,8 +345,13 @@ func (g *Generator) baseTablefromrowsSQL(expression *Expr) string {
 	return table + alias + pivots + sample + joins
 }
 
-// tablesample_sql (generator.py L2460).
+// tablesample_sql (generator.py L2686).
 func (g *Generator) baseTablesampleSQL(expression *Expr, tablesampleKeyword string) string {
+	if expression.ArgB("expressions") {
+		g.unsupported("Multiple sample sets are not supported")
+		return ""
+	}
+
 	method := g.sqlKey(expression, "method")
 	if method != "" && g.s.TABLESAMPLE_WITH_METHOD {
 		method = method + " "
@@ -412,26 +431,29 @@ func (g *Generator) pivotInValueAliases(expression *Expr) []*Expr {
 	inExprs := fields[0].Expressions()
 	step := len(columns) / len(inExprs)
 
-	// Derive the per-value suffix from the first stored column vs the first IN-list value.
-	// This correctly handles dialects (e.g. Spark single-agg) that ignore agg aliases.
-	var firstBase string
-	if truthy(srcIdentifyPivotStrings) {
-		firstBase = exprSQL(inExprs[0])
-	} else {
-		firstBase = inExprs[0].AliasOrName()
-	}
-	firstStored := columns[0].Name()
+	aggs := expression.Expressions()
+	suffix := ""
+	if len(aggs) != 1 || aggs[0].Alias() != "" {
+		// Derive the per-value suffix from the first stored column vs the first IN-list value.
+		// This correctly handles dialects (e.g. Spark single-agg) that ignore agg aliases.
+		var firstBase string
+		if truthy(srcIdentifyPivotStrings) {
+			firstBase = exprSQL(inExprs[0])
+		} else {
+			firstBase = inExprs[0].AliasOrName()
+		}
+		firstStored := columns[0].Name()
 
-	// exit if only suffix matches, not prefix. (e.g. BigQuery, which cannot be fixed)
-	if !strings.HasPrefix(firstStored, firstBase) {
-		return nil
-	}
+		// exit if only suffix matches, not prefix. (e.g. BigQuery, which cannot be fixed)
+		if !strings.HasPrefix(firstStored, firstBase) {
+			return nil
+		}
 
-	suffix := firstStored[len(firstBase):]
+		suffix = firstStored[len(firstBase):]
+	}
 
 	// Whether the target dialect would append an agg-name suffix for this pivot.
 	// Spark single-agg uniquely drops the agg alias entirely.
-	aggs := expression.Expressions()
 	anyAlias := false
 	for _, a := range aggs {
 		if a.Alias() != "" {
@@ -528,7 +550,11 @@ func (g *Generator) pivotSQL(expression *Expr) string {
 
 	alias := g.sqlKey(expression, "alias")
 	if alias != "" {
-		alias = " AS " + alias
+		if g.s.PIVOT_ALIAS_WITH_AS {
+			alias = " AS " + alias
+		} else {
+			alias = " " + alias
+		}
 	}
 
 	fields := g.expressions(expression, exprsOpts{
@@ -614,9 +640,18 @@ func (g *Generator) updateFromJoinsSQL(expression *Expr) (string, string) {
 	return joinSQL, ""
 }
 
-// update_sql (generator.py L2654).
+// update_sql (generator.py L2888).
 func (g *Generator) updateSQL(expression *Expr) string {
 	hint := g.sqlKey(expression, "hint")
+	alternative := g.sqlKey(expression, "alternative")
+	if alternative != "" {
+		if g.d.S.SUPPORTS_UPDATE_OR || g.d.Name == "" {
+			alternative = " OR " + alternative
+		} else {
+			g.unsupported("UPDATE OR " + alternative + " is not supported")
+			alternative = ""
+		}
+	}
 	this := g.sqlKey(expression, "this")
 	joinSQL, fromSQL := g.updateFromJoinsSQL(expression)
 	setSQL := g.expressions(expression, exprsOpts{flat: true})
@@ -634,7 +669,7 @@ func (g *Generator) updateSQL(expression *Expr) string {
 	if options != "" {
 		options = " OPTION(" + options + ")"
 	}
-	sql := "UPDATE" + hint + " " + this + joinSQL + " SET " + setSQL + expressionSQL + order + limit + options
+	sql := "UPDATE" + hint + alternative + " " + this + joinSQL + " SET " + setSQL + expressionSQL + order + limit + options
 	return g.prependCtes(expression, sql)
 }
 
@@ -651,10 +686,11 @@ func (g *Generator) baseValuesSQL(expression *Expr, valuesAsTable bool) string {
 			values = "(" + values + ")"
 		}
 		values = g.queryModifiers(expression, values)
+		pivots := g.expressions(expression, exprsOpts{key: "pivots", sep: strp2(""), flat: true})
 		if alias != "" {
-			return values + " AS " + alias
+			return values + " AS " + alias + pivots
 		}
-		return values
+		return values + pivots
 	}
 
 	// Converts `VALUES...` expression into a series of select unions.
@@ -692,12 +728,22 @@ func (g *Generator) baseValuesSQL(expression *Expr, valuesAsTable bool) string {
 			// exp.union(x, y, distinct=False, copy=False)
 			query = New(KUnion, "this", query, "expression", y, "distinct", false)
 		}
+		for _, key := range []string{"order", "limit", "offset"} {
+			if value := expression.ArgE(key); value != nil {
+				query.Set(key, value.Pop())
+			}
+		}
 		// query.subquery(alias_node and alias_node.this, copy=False)
 		var subAlias *Expr
 		if aliasNode != nil {
 			subAlias = aliasNode.This()
 		}
-		return g.subquerySQL(New(KSubquery, "this", query, "alias", subAlias), " AS ")
+		subquery := New(KSubquery, "this", query, "alias", subAlias)
+		if pivots := expression.Arg("pivots"); pivots != nil {
+			expression.Set("pivots", nil)
+			subquery.Set("pivots", pivots)
+		}
+		return g.subquerySQL(subquery, " AS ")
 	}
 
 	alias := ""
@@ -708,5 +754,6 @@ func (g *Generator) baseValuesSQL(expression *Expr, valuesAsTable bool) string {
 	for _, sel := range selects {
 		unions = append(unions, g.sql(sel))
 	}
-	return "(" + strings.Join(unions, " UNION ALL ") + ")" + alias
+	pivots := g.expressions(expression, exprsOpts{key: "pivots", sep: strp2(""), flat: true})
+	return "(" + g.queryModifiers(expression, strings.Join(unions, " UNION ALL ")) + ")" + alias + pivots
 }

@@ -25,7 +25,13 @@ func (p *Parser) baseParseColumnDef(this *Expr, computedColumn bool) *Expr {
 	if (kind == nil && p.match(TK_ALIAS)) || p.matchTexts("ALIAS", "MATERIALIZED") {
 		persisted := upperText(p.prev) == "MATERIALIZED"
 		ccThis := p.parseDisjunction()
-		ccPersisted := persisted || p.matchTextSeq("PERSISTED")
+		if !persisted {
+			if p.matchTextSeq("PERSISTED") {
+				persisted = true
+			} else if p.matchTexts("STORED", "VIRTUAL") {
+				persisted = upperText(p.prev) == "STORED"
+			}
+		}
 		var dataType *Expr
 		if p.matchTextSeq("AUTO") {
 			dataType = New(KVar, "this", "AUTO")
@@ -36,7 +42,7 @@ func (p *Parser) baseParseColumnDef(this *Expr, computedColumn bool) *Expr {
 		constraintKind := New(
 			KComputedColumnConstraint,
 			"this", ccThis,
-			"persisted", ccPersisted,
+			"persisted", persisted,
 			"data_type", dataType,
 			"not_null", notNull,
 		)
@@ -170,7 +176,7 @@ func (p *Parser) baseParseGeneratedAsIdentity() *Expr {
 	identity := p.matchTextSeq("IDENTITY")
 
 	if p.match(TK_L_PAREN) {
-		if p.match(TK_START_WITH) {
+		if p.matchTextSeq("START", "WITH") {
 			this.Set("start", p.parseBitwise())
 		}
 		if p.matchTextSeq("INCREMENT", "BY") {
@@ -190,7 +196,7 @@ func (p *Parser) baseParseGeneratedAsIdentity() *Expr {
 		}
 
 		if !identity {
-			this.Set("expression", p.parseRange(nil))
+			this.Set("expression", p.parseDisjunction())
 		} else if !this.ArgB("start") && p.matchNoAdvance(TK_NUMBER) {
 			args := p.parseCSV(p.parseBitwise, TK_COMMA)
 			this.Set("start", seqGet(args, 0))
@@ -209,10 +215,14 @@ func (p *Parser) parseInline() *Expr {
 	return p.expression(New(KInlineLengthColumnConstraint, "this", p.parseBitwise()))
 }
 
+func (p *Parser) baseParseDdlOnConflict() *Expr {
+	return p.parseOnConflict()
+}
+
 // _parse_not_constraint (parser.py L7492).
 func (p *Parser) parseNotConstraint() *Expr {
 	if p.matchTextSeq("NULL") {
-		return p.expression(New(KNotNullColumnConstraint))
+		return p.expression(New(KNotNullColumnConstraint, "on_conflict", p.parseDdlOnConflict()))
 	}
 	if p.matchTextSeq("CASESPECIFIC") {
 		return p.expression(New(KCaseSpecificColumnConstraint, "not_", true))
@@ -227,9 +237,9 @@ func (p *Parser) parseNotConstraint() *Expr {
 }
 
 // _parse_column_constraint (parser.py L7504).
-func (p *Parser) parseColumnConstraint() *Expr {
+func (p *Parser) baseParseColumnConstraint() *Expr {
 	var this *Expr
-	if p.match(TK_CONSTRAINT) {
+	if p.match(TK_CONSTRAINT) && !p.matchTextSetNoAdvance(p.s.RESERVED_CONSTRAINT_KINDS) {
 		this = p.parseIdVar(true, nil)
 	}
 
@@ -238,14 +248,23 @@ func (p *Parser) parseColumnConstraint() *Expr {
 		_, procedureOptionFollows = p.s.PROCEDURE_OPTIONS[upperText(p.next)]
 	}
 
+	index := p.index
 	if !procedureOptionFollows && matchTextKeys(p, p.s.CONSTRAINT_PARSERS) {
 		constraint := p.s.CONSTRAINT_PARSERS[upperText(p.prev)](p)
 		if constraint == nil {
-			p.retreat(p.index - 1)
+			p.retreat(index)
 			return nil
 		}
 
 		return p.expression(New(KColumnConstraint, "this", this, "kind", constraint))
+	}
+
+	if p.match(TK_CHARACTER_SET) || p.matchPair(TK_CHAR, TK_SET) {
+		return p.expression(New(
+			KColumnConstraint,
+			"this", this,
+			"kind", p.expression(New(KCharacterSetColumnConstraint, "this", p.parseVarOrString(false))),
+		))
 	}
 
 	return this
@@ -253,7 +272,7 @@ func (p *Parser) parseColumnConstraint() *Expr {
 
 // _parse_constraint (parser.py L7523).
 func (p *Parser) baseParseConstraint() *Expr {
-	if !p.match(TK_CONSTRAINT) {
+	if !p.match(TK_CONSTRAINT) || p.matchTextSetNoAdvance(p.s.RESERVED_CONSTRAINT_KINDS) {
 		return p.parseUnnamedConstraint(p.s.SCHEMA_UNNAMED_CONSTRAINTS)
 	}
 
@@ -335,7 +354,7 @@ func (p *Parser) baseParseUnique() *Expr {
 			indexType = p.prev.Text
 		}
 	}
-	onConflict := p.parseOnConflict()
+	onConflict := p.parseDdlOnConflict()
 	options := p.parseKeyConstraintOptions()
 	return p.expression(New(
 		KUniqueColumnConstraint,
@@ -454,9 +473,9 @@ func (p *Parser) baseParsePrimaryKeyPart() *Expr {
 	return p.parseField(false, nil, false)
 }
 
-// _parse_period_for_system_time (parser.py L7661).
+// _parse_period_for_system_time (parser.py L8362).
 func (p *Parser) parsePeriodForSystemTime() *Expr {
-	if !p.match(TK_TIMESTAMP_SNAPSHOT) {
+	if !p.matchTextSeq("FOR", "SYSTEM_TIME") {
 		p.retreat(p.index - 1)
 		return nil
 	}
@@ -483,7 +502,7 @@ func (p *Parser) baseParsePrimaryKey(wrappedOptional bool, inProps bool, namedPr
 
 	if !inProps && !p.matchNoAdvance(TK_L_PAREN) {
 		return p.expression(New(KPrimaryKeyColumnConstraint,
-			"desc", desc, "options", p.parseKeyConstraintOptions()))
+			"desc", desc, "on_conflict", p.parseDdlOnConflict(), "options", p.parseKeyConstraintOptions()))
 	}
 
 	expressions := p.parseWrappedCSV(p.parsePrimaryKeyPart, TK_COMMA, wrappedOptional)

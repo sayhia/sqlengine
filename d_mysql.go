@@ -89,6 +89,18 @@ func mysqlHasTimeSpecifier(dateFormat string) bool {
 	return false
 }
 
+// mysqlBuildTimestampadd mirrors parsers.mysql._build_timestampadd.
+func mysqlBuildTimestampadd(args []*Expr, d *Dialect) *Expr {
+	expression := buildDateDelta(KTimestampAdd, nil, "DAY", false)(args, d)
+	unit := expression.ArgE("unit")
+	unitName := "DAY"
+	if unit != nil {
+		unitName = strings.TrimPrefix(pyUpper(unit.Name()), "SQL_TSI_")
+	}
+	expression.Set("unit", VarExpr(unitName))
+	return expression
+}
+
 // mysqlStrToDate mirrors _str_to_date.
 func mysqlStrToDate(args []*Expr, d *Dialect) *Expr {
 	mysqlDateFormat := seqGet(args, 1)
@@ -116,12 +128,15 @@ func mysqlShowParser(this string, target any, full any, global any) parseFn {
 func customizeMySQL(d *Dialect) {
 	P := d.P
 
-	// RANGE_PARSERS
-	P.RANGE_PARSERS[TK_SOUNDS_LIKE] = func(p *Parser, this *Expr) *Expr {
-		left := p.expression(New(KSoundex, "this", this))
-		right := p.expression(New(KSoundex, "this", p.parseTerm()))
-		return p.expression(New(KEQ, "this", left, "expression", right))
+	// UNARY_PARSERS
+	P.UNARY_PARSERS[TK_NOT] = func(p *Parser) *Expr { return mysqlParseNot(p) }
+
+	// EXPONENT
+	P.EXPONENT = map[TokenType]Kind{
+		TK_CARET: KBitwiseXor,
 	}
+
+	// RANGE_PARSERS
 	P.RANGE_PARSERS[TK_MEMBER_OF] = func(p *Parser, this *Expr) *Expr {
 		return p.expression(New(
 			KJSONArrayContains,
@@ -172,6 +187,9 @@ func customizeMySQL(d *Dialect) {
 	P.FUNCTIONS["FORMAT"] = fromArgList(KNumberToStr)
 	P.FUNCTIONS["FROM_UNIXTIME"] = buildFormattedTime(KUnixToTime, "", nil)
 	P.FUNCTIONS["ISNULL"] = isnullToIsNull
+	P.FUNCTIONS["LEFT"] = func(args []*Expr, d *Dialect) *Expr {
+		return New(KLeft, "this", seqGet(args, 0), "expression", seqGet(args, 1), "negative_length_returns_empty", true)
+	}
 	P.FUNCTIONS["LENGTH"] = func(args []*Expr, d *Dialect) *Expr {
 		return New(KLength, "this", seqGet(args, 0), "binary", true)
 	}
@@ -180,9 +198,15 @@ func customizeMySQL(d *Dialect) {
 	P.FUNCTIONS["MONTHNAME"] = func(args []*Expr, d *Dialect) *Expr {
 		return New(KTimeToStr, "this", tsOrDsToDate0(args), "format", LiteralString("%B"))
 	}
+	P.FUNCTIONS["RIGHT"] = func(args []*Expr, d *Dialect) *Expr {
+		return New(KRight, "this", seqGet(args, 0), "expression", seqGet(args, 1), "negative_length_returns_empty", true)
+	}
 	P.FUNCTIONS["SCHEMA"] = fromArgList(KCurrentSchema)
 	P.FUNCTIONS["DATABASE"] = fromArgList(KCurrentSchema)
+	P.FUNCTIONS["STD"] = fromArgList(KStddevPop)
+	P.FUNCTIONS["STDDEV"] = fromArgList(KStddevPop)
 	P.FUNCTIONS["STR_TO_DATE"] = mysqlStrToDate
+	P.FUNCTIONS["TIMESTAMPADD"] = mysqlBuildTimestampadd
 	P.FUNCTIONS["TIMESTAMPDIFF"] = buildDateDelta(KTimestampDiff, nil, "DAY", false)
 	P.FUNCTIONS["TO_DAYS"] = func(args []*Expr, d *Dialect) *Expr {
 		diff := New(
@@ -194,6 +218,7 @@ func customizeMySQL(d *Dialect) {
 		// exp.paren(DateDiff(...) + 1)
 		return Paren(New(KAdd, "this", diff, "expression", LiteralInt(1)))
 	}
+	P.FUNCTIONS["VARIANCE"] = fromArgList(KVariancePop)
 	P.FUNCTIONS["VERSION"] = fromArgList(KCurrentVersion)
 	P.FUNCTIONS["WEEK"] = func(args []*Expr, d *Dialect) *Expr {
 		return New(KWeek, "this", tsOrDsToDate0(args), "mode", seqGet(args, 1))
@@ -210,6 +235,7 @@ func customizeMySQL(d *Dialect) {
 		return p.expression(New(KAnonymous, "this", "VALUES", "expressions", []*Expr{p.parseIdVar(true, nil)}))
 	}
 	P.FUNCTION_PARSERS["JSON_VALUE"] = func(p *Parser) *Expr { return p.parseJsonValue() }
+	P.FUNCTION_PARSERS["MID"] = func(p *Parser) *Expr { return p.parseSubstring() }
 	P.FUNCTION_PARSERS["SUBSTR"] = func(p *Parser) *Expr { return p.parseSubstring() }
 
 	// STATEMENT_PARSERS
@@ -287,30 +313,44 @@ func customizeMySQL(d *Dialect) {
 	P.SET_PARSERS["NAMES"] = func(p *Parser) *Expr { return mysqlParseSetItemNames(p) }
 
 	// CONSTRAINT_PARSERS
+	P.CONSTRAINT_PARSERS["BINARY"] = func(p *Parser) *Expr { return p.expression(New(KBinaryColumnConstraint)) }
 	P.CONSTRAINT_PARSERS["FULLTEXT"] = func(p *Parser) *Expr { return mysqlParseIndexConstraint(p, "FULLTEXT") }
 	P.CONSTRAINT_PARSERS["INDEX"] = func(p *Parser) *Expr { return mysqlParseIndexConstraint(p, "") }
 	P.CONSTRAINT_PARSERS["KEY"] = func(p *Parser) *Expr { return mysqlParseIndexConstraint(p, "") }
 	P.CONSTRAINT_PARSERS["SPATIAL"] = func(p *Parser) *Expr { return mysqlParseIndexConstraint(p, "SPATIAL") }
 	P.CONSTRAINT_PARSERS["ZEROFILL"] = func(p *Parser) *Expr { return p.expression(New(KZeroFillColumnConstraint)) }
 	P.CONSTRAINT_PARSERS["INVISIBLE"] = func(p *Parser) *Expr { return p.expression(New(KInvisibleColumnConstraint)) }
+	// MySQL defines ASCII as latin1, not the ascii character set, and UNICODE as ucs2
+	P.CONSTRAINT_PARSERS["ASCII"] = func(p *Parser) *Expr {
+		return p.expression(New(KCharacterSetColumnConstraint, "this", VarExpr("latin1")))
+	}
+	P.CONSTRAINT_PARSERS["UNICODE"] = func(p *Parser) *Expr {
+		return p.expression(New(KCharacterSetColumnConstraint, "this", VarExpr("ucs2")))
+	}
 
 	// ALTER_PARSERS
 	P.ALTER_PARSERS["CHANGE"] = func(p *Parser) any { return anyExpr(mysqlParseAlterTableModify(p, true)) }
 	P.ALTER_PARSERS["MODIFY"] = func(p *Parser) any { return anyExpr(mysqlParseAlterTableModify(p, false)) }
-	P.ALTER_PARSERS["AUTO_INCREMENT"] = func(p *Parser) any {
-		return anyExpr(p.parsePropertyAssignment(KAutoIncrementProperty))
+	P.ALTER_PARSERS["FORCE"] = func(p *Parser) any {
+		return anyExpr(p.expression(New(KForceProperty)))
 	}
 
 	// ALTER_ALTER_PARSERS
 	P.ALTER_ALTER_PARSERS["INDEX"] = func(p *Parser) *Expr { return mysqlParseAlterTableAlterIndex(p) }
 
 	// Method overrides
+	P.h.parseConjunction = mysqlParseConjunction
+	P.h.parseBitwise = mysqlParseBitwise
+	P.h.parseColumnConstraint = mysqlParseColumnConstraint
+	P.h.parseRangeOpts = mysqlParseRangeOpts
 	P.h.parseAlterTableRename = mysqlParseAlterTableRename
 	P.h.parseAlterDropAction = mysqlParseAlterDropAction
 	P.h.parseGeneratedAsIdentity = mysqlParseGeneratedAsIdentity
 	P.h.parsePrimaryKeyPart = mysqlParsePrimaryKeyPart
+	P.h.parseUnique = mysqlParseUnique
 	P.h.parseCharsetName = mysqlParseCharsetName
 	P.h.parseType = mysqlParseType
+	P.h.parseForeignKey = mysqlParseForeignKey
 	P.h.parsePrimaryKey = mysqlParsePrimaryKey
 
 	customizeMySQLGenerator(d)
@@ -320,12 +360,96 @@ func customizeMySQL(d *Dialect) {
 // MySQLParser methods
 // ---------------------------------------------------------------------------------------------
 
+// mysqlParseConjunction mirrors MySQLParser._parse_conjunction.
+func mysqlParseConjunction(p *Parser) *Expr {
+	this := p.baseParseConjunction()
+	for p.match(TK_XOR) {
+		comments := p.prevComments
+		this = p.expressionC(New(KXor, "this", this, "expression", p.baseParseConjunction()), comments)
+	}
+	return this
+}
+
+// mysqlParseNot mirrors MySQLParser._parse_not.
+func mysqlParseNot(p *Parser) *Expr {
+	if p.prev.Text == "!" {
+		// ! binds more tightly than NOT, so preserve its grouping when generating NOT.
+		return p.expression(New(KParen, "this", p.expression(New(KNot, "this", p.parseUnary()))))
+	}
+	return p.expression(New(KNot, "this", p.parseEquality()))
+}
+
+// mysqlParseBitwise mirrors MySQLParser._parse_bitwise.
+func mysqlParseBitwise(p *Parser) *Expr {
+	this := mysqlParseBitwiseAnd(p)
+	for p.match(TK_PIPE) {
+		comments := p.prevComments
+		this = p.expressionC(New(KBitwiseOr, "this", this, "expression", mysqlParseBitwiseAnd(p)), comments)
+	}
+	return this
+}
+
+func mysqlParseBitwiseAnd(p *Parser) *Expr {
+	this := mysqlParseBitwiseShift(p)
+	for p.match(TK_AMP) {
+		comments := p.prevComments
+		this = p.expressionC(New(KBitwiseAnd, "this", this, "expression", mysqlParseBitwiseShift(p)), comments)
+	}
+	return this
+}
+
+func mysqlParseBitwiseShift(p *Parser) *Expr {
+	this := p.parseTerm()
+	for {
+		var klass Kind
+		if p.matchPair(TK_LT, TK_LT) {
+			klass = KBitwiseLeftShift
+		} else if p.matchPair(TK_GT, TK_GT) {
+			klass = KBitwiseRightShift
+		} else {
+			break
+		}
+		comments := p.prevComments
+		this = p.expressionC(New(klass, "this", this, "expression", p.parseTerm()), comments)
+	}
+	return this
+}
+
+// mysqlParseColumnConstraint mirrors MySQLParser._parse_column_constraint.
+func mysqlParseColumnConstraint(p *Parser) *Expr {
+	// SIGNED is the default for numeric types, so MySQL ignores it
+	p.matchTextSeq("SIGNED")
+	if p.match(TK_KEY) {
+		return p.expression(New(KColumnConstraint, "kind", p.parsePrimaryKey(false, false, false)))
+	}
+	return p.baseParseColumnConstraint()
+}
+
+// mysqlParseRangeOpts mirrors MySQLParser._parse_range.
+func mysqlParseRangeOpts(p *Parser, this *Expr, parseIs bool) *Expr {
+	if this == nil {
+		this = p.parseBitwise()
+	}
+	if p.matchTextSeq("SOUNDS", "LIKE") {
+		this = p.expression(New(
+			KEQ,
+			"this", p.expression(New(KSoundex, "this", this)),
+			"expression", p.expression(New(KSoundex, "this", p.parseBitwise())),
+		))
+		// MySQL evaluates = and IS left to right because they have the same precedence.
+		if p.matchNoAdvance(TK_IS) {
+			this = p.expression(New(KParen, "this", this))
+		}
+	}
+	return p.baseParseRangeOpts(this, parseIs)
+}
+
 // mysqlParseAlterTableRename mirrors MySQLParser._parse_alter_table_rename.
 func mysqlParseAlterTableRename(p *Parser) *Expr {
 	if p.matchTexts("INDEX", "KEY") {
-		old := p.parseField(true, nil, false)
+		old := p.parseIdVar(true, nil)
 		p.matchTextSeq("TO")
-		newName := p.parseField(true, nil, false)
+		newName := p.parseIdVar(true, nil)
 		return p.expression(New(KRenameIndex, "this", old, "to", newName))
 	}
 	return p.baseParseAlterTableRename()
@@ -335,6 +459,12 @@ func mysqlParseAlterTableRename(p *Parser) *Expr {
 func mysqlParseAlterDropAction(p *Parser) *Expr {
 	if p.matchPair(TK_DROP, TK_PRIMARY_KEY) {
 		return p.expression(New(KDropPrimaryKey))
+	}
+	if p.matchPair(TK_DROP, TK_KEY) {
+		return p.parseDropOpts(false, "INDEX")
+	}
+	if p.matchTextSeq("DROP", "CHECK") {
+		return p.parseDropOpts(false, "CHECK")
 	}
 	return p.baseParseAlterDropAction()
 }
@@ -396,6 +526,26 @@ func mysqlParsePrimaryKeyPart(p *Parser) *Expr {
 	return p.expression(New(KColumnPrefix, "this", this, "expression", expression))
 }
 
+// mysqlParseIndexConstraintPart mirrors MySQLParser._parse_index_constraint_part.
+func mysqlParseIndexConstraintPart(p *Parser) *Expr {
+	// key_part: {col_name [(length)] | (expr)}, so only a prefixed column is followed by "("
+	if !p.matchNoAdvance(TK_L_PAREN) && p.next.ok() && p.next.Type == TK_L_PAREN {
+		return p.parsePrimaryKeyPart()
+	}
+	return p.parseDisjunction()
+}
+
+// mysqlParseIndexKeyPart mirrors MySQLParser._parse_index_key_part.
+func mysqlParseIndexKeyPart(p *Parser) *Expr {
+	// Only keep the Ordered wrapper for an explicit ASC/DESC, otherwise the implicit
+	// nulls_first leaks into other dialects as NULLS FIRST
+	ordered := p.parseOrdered(func() *Expr { return mysqlParseIndexConstraintPart(p) })
+	if ordered != nil && ordered.Arg("desc") == nil {
+		return ordered.This()
+	}
+	return ordered
+}
+
 // mysqlParseIndexConstraint mirrors MySQLParser._parse_index_constraint. kind "" means None.
 func mysqlParseIndexConstraint(p *Parser, kind string) *Expr {
 	if kind != "" {
@@ -413,8 +563,24 @@ func mysqlParseIndexConstraint(p *Parser, kind string) *Expr {
 			indexType = nil
 		}
 	}
-	expressions := p.parseWrappedCSV(func() *Expr { return p.parseOrdered(nil) }, TK_COMMA, false)
+	expressions := p.parseWrappedCSV(func() *Expr { return mysqlParseIndexKeyPart(p) }, TK_COMMA, false)
 
+	var kindArg any
+	if kind != "" {
+		kindArg = kind
+	}
+	return p.expression(New(
+		KIndexColumnConstraint,
+		"this", this,
+		"expressions", expressions,
+		"kind", kindArg,
+		"index_type", indexType,
+		"options", mysqlParseIndexConstraintOptions(p),
+	))
+}
+
+// mysqlParseIndexConstraintOptions mirrors MySQLParser._parse_index_constraint_options.
+func mysqlParseIndexConstraintOptions(p *Parser) []*Expr {
 	options := []*Expr{}
 	for {
 		var opt *Expr
@@ -451,18 +617,36 @@ func mysqlParseIndexConstraint(p *Parser, kind string) *Expr {
 
 		options = append(options, opt)
 	}
+	return options
+}
 
-	var kindArg any
-	if kind != "" {
-		kindArg = kind
+// mysqlParseIndexType mirrors MySQLParser._parse_index_type.
+func mysqlParseIndexType(p *Parser) any {
+	if p.match(TK_USING) && p.advanceAny(false) != nil {
+		return p.prev.Text
+	}
+	return nil
+}
+
+// mysqlParseUnique mirrors MySQLParser._parse_unique.
+func mysqlParseUnique(p *Parser) *Expr {
+	p.matchTexts("KEY", "INDEX")
+	this := p.parseUniqueKey()
+	indexType := mysqlParseIndexType(p)
+
+	if !p.matchNoAdvance(TK_L_PAREN) {
+		return p.expression(New(KUniqueColumnConstraint, "this", this, "index_type", indexType))
+	}
+
+	expressions := p.parseWrappedCSV(func() *Expr { return mysqlParseIndexKeyPart(p) }, TK_COMMA, false)
+	if !truthy(indexType) {
+		indexType = mysqlParseIndexType(p)
 	}
 	return p.expression(New(
-		KIndexColumnConstraint,
-		"this", this,
-		"expressions", expressions,
-		"kind", kindArg,
+		KUniqueColumnConstraint,
+		"this", p.expression(New(KSchema, "this", this, "expressions", expressions)),
 		"index_type", indexType,
-		"options", options,
+		"options", mysqlParseIndexConstraintOptions(p),
 	))
 }
 
@@ -731,7 +915,25 @@ func mysqlParsePartitionListValue(p *Parser) *Expr {
 	return p.expression(New(KPartition, "expressions", []*Expr{partList}))
 }
 
+// mysqlParseForeignKey mirrors MySQLParser._parse_foreign_key.
+func mysqlParseForeignKey(p *Parser) *Expr {
+	var this *Expr
+	if p.next.ok() && p.next.Type == TK_L_PAREN {
+		this = p.parseIdVar(true, nil)
+	}
+	fk := p.baseParseForeignKey()
+	fk.Set("this", this)
+	return fk
+}
+
 // mysqlParsePrimaryKey mirrors MySQLParser._parse_primary_key.
 func mysqlParsePrimaryKey(p *Parser, wrappedOptional bool, inProps bool, namedPrimaryKey bool) *Expr {
-	return p.baseParsePrimaryKey(wrappedOptional, inProps, true)
+	this := p.baseParsePrimaryKey(wrappedOptional, inProps, true)
+	if this.IsA(KPrimaryKey) {
+		// KEY_BLOCK_SIZE, COMMENT etc. after the key parts belong to the key, not the table
+		opts := append([]*Expr{}, this.ArgL("options")...)
+		opts = append(opts, mysqlParseIndexConstraintOptions(p)...)
+		this.Set("options", opts)
+	}
+	return this
 }

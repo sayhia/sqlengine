@@ -1,9 +1,74 @@
 package sqlengine
 
-import "sync"
+import (
+	"math/big"
+	"strings"
+	"sync"
+)
 
 // Port of sqlglot/typing/__init__.py (EXPRESSION_METADATA) plus the selection of the per-dialect
 // metadata (Dialect.EXPRESSION_METADATA class attribute).
+
+func typingIsASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func typingAnnotateSignedIntegerLiteral(a *TypeAnnotator, expression *Expr) *Expr {
+	operand := expression
+	negated := false
+	for operand.IsA(KNeg) {
+		negated = !negated
+		operand = operand.This().Unnest()
+	}
+	if operand.IsA(KLiteral) && !operand.IsString() {
+		text := operand.ThisS()
+		digits := text
+		if strings.HasPrefix(text, "+") || strings.HasPrefix(text, "-") {
+			digits = text[1:]
+		}
+		if typingIsASCIIDigits(digits) {
+			if iv, ok := new(big.Int).SetString(text, 10); ok {
+				if negated {
+					iv.Neg(iv)
+				}
+				expression.Meta()["nonnull"] = true
+				return a.setType(expression, a.dialect.IntegerTypeForBigInt(iv))
+			}
+		}
+	}
+	if expression.IsA(KLiteral) {
+		return a.annotateLiteral(expression)
+	}
+	return a.annotateUnary(expression)
+}
+
+func typingAnnotateByNumericArg(a *TypeAnnotator, expression *Expr) *Expr {
+	this := expression.This()
+	if this.IsTypeOf(DT_UNKNOWN) || annIsTypeSet(this, DataType_NUMERIC_TYPES) {
+		a.setType(expression, annT(this.Type()))
+	} else {
+		a.setType(expression, DT_INT)
+	}
+	return expression
+}
+
+func typingAnnotateIntAsDouble(a *TypeAnnotator, expression *Expr) *Expr {
+	this := expression.This()
+	if annIsTypeSet(this, DataType_INTEGER_TYPES) || annIsTypeSet(this, DataType_TEXT_TYPES) {
+		a.setType(expression, DT_DOUBLE)
+	} else {
+		a.setType(expression, annT(this.Type()))
+	}
+	return expression
+}
 
 // ExprMetadata mirrors an entry of an EXPRESSION_METADATA dict: either an annotator callback
 // ({"annotator": fn}) or a static return type ({"returns": DType | DataType}).
@@ -60,23 +125,24 @@ var typingBinarySubclasses = []Kind{
 	KArrayPosition, KBinary, KBitwiseAnd, KBitwiseLeftShift, KBitwiseOr, KBitwiseRightShift, KBitwiseXor,
 	KCollate, KConnector, KCorr, KDPipe, KDistance, KDistanceNd, KDiv, KDot, KEQ, KEscape, KExtendsLeft,
 	KExtendsRight, KGT, KGTE, KGlob, KILike, KIntDiv, KIs, KJSONArrayContains, KJSONBContains,
-	KJSONBContainsAllTopKeys, KJSONBContainsAnyTopKeys, KJSONBDeleteAtPath, KJSONBExtract,
+	KJSONBContainsAllTopKeys, KJSONBContainsAnyTopKeys, KJSONBContainsTopKey, KJSONBDeleteAtPath, KJSONBExtract,
 	KJSONBExtractScalar, KJSONBPathExists, KJSONExtract, KJSONExtractScalar, KKwarg, KLT, KLTE, KLike,
 	KMatch, KMod, KMul, KNEQ, KNestedJSONSelect, KNullSafeEQ, KNullSafeNEQ, KOperator, KOr, KOverlaps,
 	KPow, KPropertyEQ, KRegexpFullMatch, KRegexpILike, KRegexpLike, KSimilarTo, KSub, KXor,
 }
 
-// typingUnarySubclasses mirrors subclasses(exp.__name__, (exp.Unary, exp.Alias, exp.IgnoreNulls, exp.RespectNulls)).
+// typingUnarySubclasses mirrors subclasses(exp.__name__, (exp.Unary, exp.Alias, exp.IgnoreNulls, exp.RespectNulls, exp.FormatPhrase, exp.TeradataTitle)).
 var typingUnarySubclasses = []Kind{
-	KAlias, KBitwiseNot, KIgnoreNulls, KNeg, KNot, KParen, KPivotAlias, KRespectNulls, KUnary,
+	KAlias, KBitwiseNot, KFormatPhrase, KIgnoreNulls, KNeg, KNot, KParen, KPivotAlias, KPos,
+	KRespectNulls, KTeradataNamed, KTeradataTitle, KUnary,
 }
 
 // typingBaseMetadata builds sqlglot.typing.EXPRESSION_METADATA.
 func typingBaseMetadata() ExprMetadataType {
 	m := ExprMetadataType{}
 
-	m.annotators("typing/__init__.py:20", func(a *TypeAnnotator, e *Expr) { a.annotateBinary(e) }, typingBinarySubclasses...)
-	m.annotators("typing/__init__.py:24", func(a *TypeAnnotator, e *Expr) { a.annotateUnary(e) }, typingUnarySubclasses...)
+	m.annotators("typing/__init__.py:95", func(a *TypeAnnotator, e *Expr) { a.annotateBinary(e) }, typingBinarySubclasses...)
+	m.annotators("typing/__init__.py:99", func(a *TypeAnnotator, e *Expr) { a.annotateUnary(e) }, typingUnarySubclasses...)
 	m.returns(
 		DT_BIGINT,
 		KApproxDistinct,
@@ -100,18 +166,17 @@ func typingBaseMetadata() ExprMetadataType {
 		DT_BOOLEAN,
 		KAll,
 		KAny,
-		KArrayContains,
 		KBetween,
 		KBoolean,
 		KContains,
 		KEndsWith,
 		KExists,
 		KIn,
+		KIsArray,
 		KIsInf,
 		KIsNan,
 		KLogicalAnd,
 		KLogicalOr,
-		KRegexpLike,
 		KStartsWith,
 	)
 	m.returns(
@@ -132,6 +197,7 @@ func typingBaseMetadata() ExprMetadataType {
 		KDatetime,
 		KDatetimeAdd,
 		KDatetimeSub,
+		KTsOrDsToDatetime,
 	)
 	m.returns(
 		DT_DOUBLE,
@@ -181,7 +247,6 @@ func typingBaseMetadata() ExprMetadataType {
 		DT_INT,
 		KAscii,
 		KBitLength,
-		KCeil,
 		KDatetimeDiff,
 		KDayOfMonth,
 		KDayOfWeek,
@@ -248,6 +313,8 @@ func typingBaseMetadata() ExprMetadataType {
 		KConcatWs,
 		KChr,
 		KCurrentCatalog,
+		KCurrentPath,
+		KCurrentRole,
 		KCurrentSchema,
 		KCurrentVersion,
 		KCurrentUser,
@@ -272,6 +339,7 @@ func typingBaseMetadata() ExprMetadataType {
 		KTrim,
 		KToBase32,
 		KToBase64,
+		KToChar,
 		KTranslate,
 		KTsOrDsToDateStr,
 		KTypeof,
@@ -279,8 +347,14 @@ func typingBaseMetadata() ExprMetadataType {
 		KUnixToTimeStr,
 		KUpper,
 	)
+	m.returns(DT_VARIANT, KToVariant)
 	m.annotators(
-		"typing/__init__.py:260", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this") },
+		"typing/__init__.py:48", func(a *TypeAnnotator, e *Expr) { typingAnnotateByNumericArg(a, e) },
+		KCeil,
+		KFloor,
+	)
+	m.annotators(
+		"typing/__init__.py:358", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this") },
 		KAbs,
 		KAnyValue,
 		KArrayConcatAgg,
@@ -293,50 +367,56 @@ func typingBaseMetadata() ExprMetadataType {
 		KLimit,
 		KNthValue,
 		KOrder,
-		KSortArray,
+		KArraySort,
 		KWindow,
 	)
 	m.annotators(
-		"typing/__init__.py:279", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "expressions") },
+		"typing/__init__.py:377", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "expressions") },
 		KArrayConcat,
 		KCoalesce,
 		KGreatest,
 		KLeast,
+	)
+	m.annotators(
+		"typing/__init__.py:387", func(a *TypeAnnotator, e *Expr) {
+			a.annotateByArgsFull(e, false, e.Arg("count") != nil, "this", "expressions")
+		},
 		KMax,
 		KMin,
 	)
 	m.annotators(
-		"typing/__init__.py:290", func(a *TypeAnnotator, e *Expr) { a.annotateByArrayElement(e) },
+		"typing/__init__.py:394", func(a *TypeAnnotator, e *Expr) { a.annotateByArrayElement(e) },
 		KArrayFirst,
 		KArrayLast,
 	)
-	m.annotators("typing/__init__.py:296", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:400", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, annT(a.schema.GetUDFType(e, nil, nil)))
 	}, KAnonymous)
 	m.annotators(
-		"typing/__init__.py:298", func(a *TypeAnnotator, e *Expr) { a.annotateTimeunit(e) },
+		"typing/__init__.py:402", func(a *TypeAnnotator, e *Expr) { a.annotateTimeunit(e) },
 		KDateAdd,
 		KDateSub,
 		KDateTrunc,
 	)
 	m.annotators(
-		"typing/__init__.py:306", func(a *TypeAnnotator, e *Expr) { a.setType(e, annT(e.ArgE("to"))) },
+		"typing/__init__.py:410", func(a *TypeAnnotator, e *Expr) { a.setType(e, annT(e.ArgE("to"))) },
 		KCast,
+		KTeradataConversion,
 		KTryCast,
 	)
 	m.annotators(
-		"typing/__init__.py:313", func(a *TypeAnnotator, e *Expr) { a.annotateMap(e) },
+		"typing/__init__.py:418", func(a *TypeAnnotator, e *Expr) { a.annotateMap(e) },
 		KMap,
 		KVarMap,
 	)
-	m.annotators("typing/__init__.py:319", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:424", func(a *TypeAnnotator, e *Expr) {
 		a.annotateByArgsFull(e, false, true, "expressions")
 	}, KArray)
-	m.annotators("typing/__init__.py:320", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:425", func(a *TypeAnnotator, e *Expr) {
 		a.annotateByArgsFull(e, false, true, "this")
 	}, KArrayAgg)
-	m.annotators("typing/__init__.py:321", func(a *TypeAnnotator, e *Expr) { a.annotateBracket(e) }, KBracket)
-	m.annotators("typing/__init__.py:323", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:426", func(a *TypeAnnotator, e *Expr) { a.annotateBracket(e) }, KBracket)
+	m.annotators("typing/__init__.py:428", func(a *TypeAnnotator, e *Expr) {
 		var args []any
 		for _, ifExpr := range e.ArgL("ifs") {
 			args = append(args, annT(ifExpr.ArgE("true")))
@@ -344,64 +424,66 @@ func typingBaseMetadata() ExprMetadataType {
 		args = append(args, "default")
 		a.annotateByArgs(e, args...)
 	}, KCase)
-	m.annotators("typing/__init__.py:328", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:433", func(a *TypeAnnotator, e *Expr) {
 		if e.ArgB("big_int") {
 			a.setType(e, DT_BIGINT)
 		} else {
 			a.setType(e, DT_INT)
 		}
 	}, KCount)
-	m.annotators("typing/__init__.py:333", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:438", func(a *TypeAnnotator, e *Expr) {
 		if e.ArgB("big_int") {
 			a.setType(e, DT_BIGINT)
 		} else {
 			a.setType(e, DT_INT)
 		}
 	}, KDateDiff)
-	m.annotators("typing/__init__.py:337", func(a *TypeAnnotator, e *Expr) {}, KDataType)
-	m.annotators("typing/__init__.py:338", func(a *TypeAnnotator, e *Expr) { a.annotateDiv(e) }, KDiv)
-	m.annotators("typing/__init__.py:339", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "expressions") }, KDistinct)
-	m.annotators("typing/__init__.py:340", func(a *TypeAnnotator, e *Expr) { a.annotateDot(e) }, KDot)
-	m.annotators("typing/__init__.py:341", func(a *TypeAnnotator, e *Expr) { a.annotateExplode(e) }, KExplode)
-	m.annotators("typing/__init__.py:342", func(a *TypeAnnotator, e *Expr) { a.annotateExtract(e) }, KExtract)
-	m.annotators("typing/__init__.py:344", func(a *TypeAnnotator, e *Expr) {
-		if e.ArgB("is_integer") {
+	m.annotators("typing/__init__.py:442", func(a *TypeAnnotator, e *Expr) {}, KDataType)
+	m.annotators("typing/__init__.py:443", func(a *TypeAnnotator, e *Expr) { a.annotateDiv(e, false) }, KDiv)
+	m.annotators("typing/__init__.py:444", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "expressions") }, KDistinct)
+	m.annotators("typing/__init__.py:445", func(a *TypeAnnotator, e *Expr) { a.annotateDot(e) }, KDot)
+	m.annotators("typing/__init__.py:446", func(a *TypeAnnotator, e *Expr) { a.annotateExplode(e) }, KExplode)
+	m.annotators("typing/__init__.py:447", func(a *TypeAnnotator, e *Expr) { a.annotateExtract(e) }, KExtract)
+	m.annotators("typing/__init__.py:449", func(a *TypeAnnotator, e *Expr) {
+		if e.ArgB("is_character") {
+			a.setType(e, DT_VARCHAR)
+		} else if e.ArgB("is_integer") {
 			a.setType(e, DT_BIGINT)
 		} else {
 			a.setType(e, DT_BINARY)
 		}
 	}, KHexString)
-	m.annotators("typing/__init__.py:350", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:457", func(a *TypeAnnotator, e *Expr) {
 		a.annotateByArgsFull(e, false, true, "start", "end", "step")
 	}, KGenerateSeries)
-	m.annotators("typing/__init__.py:353", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:460", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, DataTypeBuild("ARRAY<DATE>", nil, false, true))
 	}, KGenerateDateArray)
-	m.annotators("typing/__init__.py:356", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:463", func(a *TypeAnnotator, e *Expr) {
 		a.setType(e, DataTypeBuild("ARRAY<TIMESTAMP>", nil, false, true))
 	}, KGenerateTimestampArray)
-	m.annotators("typing/__init__.py:358", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "true", "false") }, KIf)
-	m.annotators("typing/__init__.py:359", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "default") }, KLag)
-	m.annotators("typing/__init__.py:360", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "default") }, KLead)
-	m.annotators("typing/__init__.py:361", func(a *TypeAnnotator, e *Expr) { a.annotateLiteral(e) }, KLiteral)
+	m.annotators("typing/__init__.py:465", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "true", "false") }, KIf)
+	m.annotators("typing/__init__.py:466", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "default") }, KLag)
+	m.annotators("typing/__init__.py:467", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "default") }, KLead)
+	m.annotators("typing/__init__.py:468", func(a *TypeAnnotator, e *Expr) { a.annotateLiteral(e) }, KLiteral)
 	m.returns(DT_NULL, KNull)
-	m.annotators("typing/__init__.py:363", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "expression") }, KNullif)
-	m.annotators("typing/__init__.py:364", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "expression") }, KPropertyEQ)
-	m.annotators("typing/__init__.py:365", func(a *TypeAnnotator, e *Expr) { a.annotateStruct(e) }, KStruct)
-	m.annotators("typing/__init__.py:367", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:470", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "this", "expression") }, KNullif)
+	m.annotators("typing/__init__.py:471", func(a *TypeAnnotator, e *Expr) { a.annotateByArgs(e, "expression") }, KPropertyEQ)
+	m.annotators("typing/__init__.py:472", func(a *TypeAnnotator, e *Expr) { a.annotateStruct(e) }, KStruct)
+	m.annotators("typing/__init__.py:474", func(a *TypeAnnotator, e *Expr) {
 		a.annotateByArgsFull(e, true, false, "this", "expressions")
 	}, KSum)
-	m.annotators("typing/__init__.py:370", func(a *TypeAnnotator, e *Expr) {
+	m.annotators("typing/__init__.py:477", func(a *TypeAnnotator, e *Expr) {
 		if e.ArgB("with_tz") {
 			a.setType(e, DT_TIMESTAMPTZ)
 		} else {
 			a.setType(e, DT_TIMESTAMP)
 		}
 	}, KTimestamp)
-	m.annotators("typing/__init__.py:375", func(a *TypeAnnotator, e *Expr) { a.annotateToMap(e) }, KToMap)
-	m.annotators("typing/__init__.py:376", func(a *TypeAnnotator, e *Expr) { a.annotateUnnest(e) }, KUnnest)
-	m.annotators("typing/__init__.py:377", func(a *TypeAnnotator, e *Expr) { a.annotateWithinGroup(e) }, KWithinGroup)
-	m.annotators("typing/__init__.py:378", func(a *TypeAnnotator, e *Expr) { a.annotateSubquery(e) }, KSubquery)
+	m.annotators("typing/__init__.py:482", func(a *TypeAnnotator, e *Expr) { a.annotateToMap(e) }, KToMap)
+	m.annotators("typing/__init__.py:483", func(a *TypeAnnotator, e *Expr) { a.annotateUnnest(e) }, KUnnest)
+	m.annotators("typing/__init__.py:484", func(a *TypeAnnotator, e *Expr) { a.annotateWithinGroup(e) }, KWithinGroup)
+	m.annotators("typing/__init__.py:485", func(a *TypeAnnotator, e *Expr) { a.annotateSubquery(e) }, KSubquery)
 
 	return m
 }
@@ -426,6 +508,7 @@ func init() {
 		"snowflake":  typingSnowflakeMetadata,
 		"spark":      typingSparkMetadata,
 		"spark2":     typingSpark2Metadata,
+		"sqlite":     typingSQLiteMetadata,
 		"tsql":       typingTSQLMetadata,
 	}
 }

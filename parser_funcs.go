@@ -86,7 +86,7 @@ func (p *Parser) parseSlice(this *Expr) *Expr {
 	var end *Expr
 	if p.matchPairNoAdvance(TK_DASH, TK_COLON) {
 		p.advance(1)
-		end = New(KNeg, "this", LiteralNumber("1"))
+		end = nil
 	} else {
 		end = p.parseAssignment()
 	}
@@ -151,12 +151,11 @@ func (p *Parser) baseParseIf() *Expr {
 
 		condition := p.parseDisjunction()
 
-		if condition == nil {
+		if condition == nil || !p.match(TK_THEN) {
 			p.retreat(index)
 			return nil
 		}
 
-		p.match(TK_THEN)
 		true_ := p.parseDisjunction()
 		var false_ *Expr
 		if p.match(TK_ELSE) {
@@ -192,27 +191,79 @@ func (p *Parser) baseParseExtract() *Expr {
 		this = p.parseVarOrString(true)
 	}
 
-	if p.match(TK_FROM) {
-		return p.expression(New(KExtract, "this", this, "expression", p.parseBitwise()))
-	}
-
-	if !p.match(TK_COMMA) {
+	if !p.matchAny(TK_FROM, TK_COMMA) {
 		p.raiseError("Expected FROM or comma after EXTRACT", p.prev)
 	}
 
-	return p.expression(New(KExtract, "this", this, "expression", p.parseBitwise()))
+	expression := p.parseBitwise()
+	if expression != nil && this.IsA(KVar, KLiteral) {
+		if fn, ok := p.s.EXTRACT_FUNCTIONS[pyUpper(this.Name())]; ok && fn != nil {
+			comments := this.PopComments()
+			return p.expressionC(fn([]*Expr{expression}), comments)
+		}
+	}
+	return p.buildExtract(this, expression)
+}
+
+func (p *Parser) baseBuildExtract(part, value *Expr) *Expr {
+	return p.expression(New(KExtract, "this", part, "expression", value))
+}
+
+func (p *Parser) parseTableArgument(tableToken *Token) *Expr {
+	if tableToken == nil && p.match(TK_TABLE) {
+		tableToken = p.prev
+	}
+	var relation *Expr
+	if tableToken != nil {
+		relation = p.parseWrapped(func() *Expr {
+			return p.parseTableParts(false, false, false, false)
+		}, true)
+	} else {
+		relation = p.parseTable(false, false, nil, false, false, false, false)
+	}
+	if relation.IsA(KTable) {
+		var cs []string
+		if tableToken != nil {
+			cs = tableToken.Comments
+		}
+		e := New(KTableArgument, "this", relation)
+		e.updatePositionsTok(tableToken)
+		if len(cs) > 0 {
+			e.AddComments(cs, false)
+		} else {
+			p.addComments(e)
+		}
+		return e
+	}
+	return relation
 }
 
 // _parse_gap_fill (parser.py L7885).
 func (p *Parser) parseGapFill() *Expr {
-	p.match(TK_TABLE)
-	this := p.parseTable(false, false, nil, false, false, false, false)
+	this := p.parseTableArgument(nil)
 
 	p.match(TK_COMMA)
 	args := append([]*Expr{this}, p.parseCSV(func() *Expr { return p.parseLambda(false) }, TK_COMMA)...)
 
-	gapFill := chunkEFromArgList(KGapFill, args)
+	gapFill := FromArgList(KGapFill, args)
 	return p.validateExpression(gapFill, args)
+}
+
+// _parse_weight_string (parser.py).
+func (p *Parser) parseWeightString() *Expr {
+	name := ""
+	if tok := chunkETokenAt(p.tokens, p.index-2); tok != nil {
+		name = tok.Text
+	}
+	args := p.parseCSV(p.parseAssignment, TK_COMMA)
+	if len(args) != 1 {
+		return p.expression(New(KAnonymous, "this", name, "expressions", args))
+	}
+	var to any = false
+	if p.match(TK_ALIAS) {
+		to = p.parseTypes(false, true, false, false)
+	}
+	return p.expression(New(KWeightString, "this", args[0], "to", to))
 }
 
 // _parse_char (parser.py L7895).
@@ -272,6 +323,13 @@ func (p *Parser) parseCast(strict bool, safe bool) *Expr {
 			to = NewDataType(DT_UNKNOWN)
 		}
 		if DataType_TEMPORAL_TYPES.Has(to.DTypeOf()) {
+			if default_ != nil {
+				for hx := range default_.FindAll(KHexString) {
+					if hx.ArgB("is_character") {
+						p.raiseError("Hexadecimal character defaults are not supported with FORMAT", nil)
+					}
+				}
+			}
 			kind := KStrToTime
 			if to.DTypeOf() == DT_DATE {
 				kind = KStrToDate
@@ -300,10 +358,8 @@ func (p *Parser) parseCast(strict bool, safe bool) *Expr {
 		p.raiseError("Expected TYPE after CAST", nil)
 	} else if to.IsA(KIdentifier) {
 		to = chunkEDataTypeFromStr(to.Name(), p.d, true)
-	} else if to.DTypeOf() == DT_CHAR && p.match(TK_CHARACTER_SET) {
-		dt := NewDataType(DT_CHARACTER_SET)
-		dt.Set("kind", p.parseVarOrString(false))
-		to = dt
+	} else {
+		to = p.parseCharCharset(to)
 	}
 
 	return p.buildCast(
@@ -318,7 +374,7 @@ func (p *Parser) parseCast(strict bool, safe bool) *Expr {
 }
 
 // _parse_string_agg (parser.py L7970).
-func (p *Parser) parseStringAgg() *Expr {
+func (p *Parser) baseParseStringAgg() *Expr {
 	var args []*Expr
 	if p.match(TK_DISTINCT) {
 		args = []*Expr{p.expression(New(KDistinct, "expressions", []*Expr{p.parseDisjunction()}))}
@@ -326,7 +382,12 @@ func (p *Parser) parseStringAgg() *Expr {
 			args = append(args, p.parseCSV(p.parseDisjunction, TK_COMMA)...)
 		}
 	} else {
+		p.match(TK_ALL)
 		args = p.parseCSV(p.parseDisjunction, TK_COMMA)
+	}
+
+	if len(args) == 1 && (p.s.STRING_AGG_DEFAULT_SEPARATOR != "" || p.s.STRING_AGG_DEFAULT_SEPARATOR_SET) {
+		args = append(args, LiteralString(p.s.STRING_AGG_DEFAULT_SEPARATOR))
 	}
 
 	var onOverflow *Expr
@@ -354,20 +415,21 @@ func (p *Parser) parseStringAgg() *Expr {
 	// Checks if we can parse an order clause: WITHIN GROUP (ORDER BY <order_by_expression_list> [ASC | DESC]).
 	// This is done "manually", instead of letting _parse_window parse it into an exp.WithinGroup node, so that
 	// the STRING_AGG call is parsed like in MySQL / SQLite and can thus be transpiled more easily to them.
+	comments := p.prevComments
 	if !p.matchTextSeq("WITHIN", "GROUP") {
 		p.retreat(index)
-		return p.validateExpression(chunkEFromArgList(KGroupConcat, args), args)
+		return p.validateExpression(FromArgList(KGroupConcat, args), args)
 	}
 
 	// The corresponding match_r_paren will be called in parse_function (caller)
 	p.matchLParen(nil)
 
-	return p.expression(New(
+	return p.expressionC(New(
 		KGroupConcat,
 		"this", p.parseOrder(seqGet(args, 0), false),
 		"separator", seqGet(args, 1),
 		"on_overflow", onOverflow,
-	))
+	), comments)
 }
 
 // _parse_convert (parser.py L8024)
@@ -386,10 +448,20 @@ func (p *Parser) baseParseConvert(strict bool, safe bool) *Expr {
 		to = NewDataType(DT_CHARACTER_SET)
 		to.Set("kind", p.parseCharsetName())
 	} else if p.match(TK_COMMA) {
-		to = p.parseTypes(false, false, true, false)
+		to = p.parseCharCharset(p.parseTypes(false, false, true, false))
 	}
 
 	return p.buildCast(strict, "this", this, "to", to, "safe", safeV)
+}
+
+// _parse_char_charset (parser.py).
+func (p *Parser) parseCharCharset(to *Expr) *Expr {
+	if to.IsA(KDataType) && to.DTypeOf() == DT_CHAR &&
+		(p.match(TK_CHARACTER_SET) || p.matchTextSeq("CHARACTER", "SET")) {
+		to.Set("this", DT_CHARACTER_SET)
+		to.Set("kind", p.parseVarOrString(false))
+	}
+	return to
 }
 
 // _parse_xml_element (parser.py L8036).
@@ -841,12 +913,41 @@ func (p *Parser) parseHavingMax(this *Expr) *Expr {
 	return this
 }
 
+// _parse_per (parser.py).
+func (p *Parser) parsePer(this *Expr) *Expr {
+	if p.next.Type == TK_L_PAREN && p.matchTextSeq("PER") {
+		return p.expression(New(KPer, "this", this, "expressions", p.parseWrappedCSV(p.parsePerKey, TK_COMMA, false)))
+	}
+	return this
+}
+
+func (p *Parser) parsePerKey() *Expr {
+	this := p.parseDisjunction()
+	var withFill *Expr
+	if this != nil {
+		withFill = p.parseWithFill()
+	}
+	if withFill == nil {
+		return this
+	}
+	return p.expression(New(KOrdered, "this", this, "nulls_first", false, "with_fill", withFill))
+}
+
 // _parse_window (parser.py L8391).
 func (p *Parser) baseParseWindow(this *Expr, alias bool) *Expr {
 	fn := this
 	var comments []string
 	if fn != nil {
 		comments = fn.Comments()
+	}
+
+	// https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/img_text/nth_value.html
+	if p.s.SUPPORTS_NTH_VALUE_FROM_MODIFIER && this.IsA(KNthValue) {
+		if p.matchTextSeq("FROM", "FIRST") {
+			this.Set("from_first", true)
+		} else if p.matchTextSeq("FROM", "LAST") {
+			this.Set("from_first", false)
+		}
 	}
 
 	// T-SQL allows the OVER (...) syntax after WITHIN GROUP.
@@ -877,7 +978,11 @@ func (p *Parser) baseParseWindow(this *Expr, alias bool) *Expr {
 	//   and Snowflake chose to do the same for familiarity
 	//   https://docs.snowflake.com/en/sql-reference/functions/first_value.html#usage-notes
 	if this.IsA(KAggFunc) {
-		ignoreRespect := this.Find(KIgnoreNulls, KRespectNulls)
+		var ignoreRespect *Expr
+		for n := range FindAllInScope(this, KIgnoreNulls, KRespectNulls) {
+			ignoreRespect = n
+			break
+		}
 
 		if ignoreRespect != nil && ignoreRespect != this {
 			ignoreRespect.Replace(ignoreRespect.This())
@@ -979,7 +1084,7 @@ func chunkEWindowSide(ws windowSpec) any {
 // _parse_partition_and_order (parser.py L8504).
 func (p *Parser) baseParsePartitionAndOrder() ([]*Expr, *Expr) {
 	partition := p.parsePartitionBy()
-	order := p.parseOrder(nil, false)
+	order := p.parseOrderOpts(nil, false, false)
 	return partition, order
 }
 
@@ -1205,8 +1310,19 @@ func (p *Parser) parseStarOp(keywords ...string) []*Expr {
 	return nil
 }
 
+// _is_table_query (parser.py).
+func (p *Parser) isTableQuery() bool {
+	return p.s.SUPPORTS_TABLE_QUERY &&
+		p.curr.Type == TK_TABLE &&
+		(p.s.ID_VAR_TOKENS.Has(p.next.Type) || p.next.Type == TK_ONLY)
+}
+
 // _parse_select_or_expression (parser.py L8706).
 func (p *Parser) parseSelectOrExpression(alias bool) *Expr {
+	if p.isTableQuery() {
+		return p.parseSelect(false, false, true, true, true, nil)
+	}
+
 	var this *Expr
 	if alias {
 		this = p.parseAlias(p.parseAssignment(), true)
@@ -1220,7 +1336,7 @@ func (p *Parser) parseSelectOrExpression(alias bool) *Expr {
 }
 
 // _parse_ddl_select (parser.py L8716).
-func (p *Parser) parseDdlSelect() *Expr {
+func (p *Parser) baseParseDdlSelect() *Expr {
 	return p.parseQueryModifiers(
 		p.parseSetOperations(p.parseSelect(true, false, false, true, true, nil)),
 	)
@@ -1247,34 +1363,22 @@ func chunkEColumn(col string) *Expr {
 
 // chunkEFromArgList mirrors Func.from_arg_list.
 func chunkEFromArgList(k Kind, args []*Expr) *Expr {
-	argTypes := k.ArgTypes()
-	var kv []any
-	if k.isVarLenArgs() && len(argTypes) > 0 {
-		// If this function supports variable length argument treat the last argument as such.
-		nonVar := argTypes[:len(argTypes)-1]
-		n := 0
-		for ; n < len(args) && n < len(nonVar); n++ {
-			kv = append(kv, nonVar[n].name, args[n])
-		}
-		rest := []*Expr{}
-		if len(nonVar) < len(args) {
-			rest = append(rest, args[len(nonVar):]...)
-		}
-		kv = append(kv, argTypes[len(argTypes)-1].name, rest)
-	} else {
-		for i := 0; i < len(args) && i < len(argTypes); i++ {
-			kv = append(kv, argTypes[i].name, args[i])
-		}
-	}
-	return New(k, kv...)
+	return FromArgList(k, args)
 }
 
 // chunkEBuildArrayConstructor mirrors parser.build_array_constructor.
 func chunkEBuildArrayConstructor(k Kind, args []*Expr, bracketKind TokenType, d *Dialect) *Expr {
 	arrayExp := New(k, "expressions", args)
 
-	if k == KArray && d.S.HAS_DISTINCT_ARRAY_CONSTRUCTORS {
-		arrayExp.Set("bracket_notation", bracketKind == TK_L_BRACKET)
+	if k == KArray {
+		if len(args) == 1 && args[0].IsA(KQuery) {
+			arrayExp.Set("value_constructor", true)
+		} else {
+			arrayExp.Set("value_constructor", false)
+		}
+		if d.S.HAS_DISTINCT_ARRAY_CONSTRUCTORS {
+			arrayExp.Set("bracket_notation", bracketKind == TK_L_BRACKET)
+		}
 	}
 
 	return arrayExp

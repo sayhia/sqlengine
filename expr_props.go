@@ -129,7 +129,13 @@ func (e *Expr) Selects() []*Expr {
 		}
 		return []*Expr{}
 	case KUDTF:
-		return e.udtfSelects()
+		cols := e.udtfSelects()
+		if e.IsA(KLateral) && e.This().IsA(KUnnest) {
+			if off := e.This().ArgE("offset"); off.IsA(KIdentifier) {
+				cols = append(append([]*Expr{}, cols...), off)
+			}
+		}
+		return cols
 	}
 	return nil
 }
@@ -160,11 +166,42 @@ func (e *Expr) NamedSelects() []string {
 		}
 		return out
 	case KSetOperation:
-		x := e
-		for x.IsA(KSetOperation) {
-			x = x.This().Unnest()
+		var names []string
+		stack := []*Expr{e}
+		byName := false
+		for len(stack) > 0 {
+			x := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if !x.IsA(KSetOperation) {
+				names = append(names, x.NamedSelects()...)
+				continue
+			}
+			broke := false
+			for x.IsA(KSetOperation) {
+				if x.ArgB("by_name") {
+					byName = true
+					stack = append(stack, x.Expression().Unnest(), x.This().Unnest())
+					broke = true
+					break
+				}
+				x = x.This().Unnest()
+			}
+			if !broke {
+				names = append(names, namedSelectsOf(x)...)
+			}
 		}
-		return namedSelectsOf(x)
+		if byName {
+			seen := make(map[string]struct{}, len(names))
+			dedup := make([]string, 0, len(names))
+			for _, n := range names {
+				if _, ok := seen[n]; !ok {
+					seen[n] = struct{}{}
+					dedup = append(dedup, n)
+				}
+			}
+			return dedup
+		}
+		return names
 	case KTable:
 		return []string{}
 	case KDDL:

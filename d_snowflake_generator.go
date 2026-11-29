@@ -1,7 +1,6 @@
 package sqlengine
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 )
@@ -63,36 +62,6 @@ func snowflakeUnqualifyPivotColumns(expression *Expr) *Expr {
 				if fieldExpr.IsA(KPivotAny) {
 					unqualifiedFieldExpr := transformUnqualifyColumns(fieldExpr)
 					field.SetIndex("expressions", unqualifiedFieldExpr, 0, true)
-				}
-			}
-		}
-	}
-
-	return expression
-}
-
-// _flatten_structured_types_unless_iceberg.
-func snowflakeFlattenStructuredTypesUnlessIceberg(expression *Expr) *Expr {
-	if !expression.IsA(KCreate) {
-		panic(&ValueError{Msg: "AssertionError"})
-	}
-
-	flattenStructuredType := func(expression *Expr) *Expr {
-		if expression.IsA(KDataType) {
-			if dt, ok := expression.Arg("this").(DType); ok && DataType_NESTED_TYPES.Has(dt) {
-				expression.Set("expressions", nil)
-			}
-		}
-		return expression
-	}
-
-	props := expression.ArgE("properties")
-	if expression.This().IsA(KSchema) && !(props != nil && props.Find(KIcebergProperty) != nil) {
-		for _, schemaExpression := range expression.This().Expressions() {
-			if schemaExpression.IsA(KColumnDef) {
-				columnType := schemaExpression.ArgE("kind")
-				if columnType.IsA(KDataType) {
-					columnType.Transform(flattenStructuredType, false)
 				}
 			}
 		}
@@ -206,19 +175,33 @@ func snowflakeTransformGenerateDateArray(expression *Expr) *Expr {
 	return expression
 }
 
+// _array_sort_sql.
+func snowflakeArraySortSQL(g *Generator, e *Expr) string {
+	dhUnsupportedArgs(g, e, "expression")
+	asc := e.ArgE("asc")
+	nullsFirst := e.ArgE("nulls_first")
+	if asc == nil && nullsFirst.Equal(Boolean(false)) {
+		nullsFirst = nil
+	} else if asc == nil && nullsFirst != nil {
+		asc = Boolean(true)
+	} else if asc.Equal(Boolean(false)) && nullsFirst.Equal(Boolean(true)) {
+		nullsFirst = nil
+	}
+	return g.fn("ARRAY_SORT", e.Arg("this"), asc, nullsFirst)
+}
+
 // _regexpextract_sql.
 func snowflakeRegexpExtractSQL(g *Generator, e *Expr) string {
 	// Other dialects don't support all of the following parameters, so we need to
 	// generate default values as necessary to ensure the transpilation is correct
 	group := e.ArgE("group")
+	parameters := e.ArgE("parameters")
 
-	// To avoid generating all these default values, we set group to None if
-	// it's 0 (also default value) which doesn't trigger the following chain
-	if group != nil && group.Name() == "0" {
+	hasE := parameters != nil && parameters.IsString() && strings.Contains(parameters.Name(), "e")
+	if e.ArgB("inferred_group") || (group != nil && !hasE && group.Name() == "0") {
 		group = nil
 	}
 
-	parameters := e.ArgE("parameters")
 	if parameters == nil && group != nil {
 		parameters = LiteralString("c")
 	}
@@ -290,6 +273,7 @@ func snowflakeQualifyUnnestedColumns(expression *Expr) *Expr {
 	}
 
 	var unnestIdentifier *Expr
+	offsetName := ""
 	origExpression := expression.Copy()
 
 	for _, unnest := range unnests {
@@ -359,9 +343,14 @@ func snowflakeQualifyUnnestedColumns(expression *Expr) *Expr {
 			return origExpression
 		}
 
+		// An offset alias takes precedence over an implicit struct field of the same name.
+		offsetName = pyLower(unnest.Text("offset"))
+		delete(unnestColumns, offsetName)
 		unnestToIdentifier = append(unnestToIdentifier, unnestIdent{unnest, unnestIdentifier})
 		for _, c := range unnestColumnsOrder {
-			columnSource[pyLower(c)] = unnestIdentifier
+			if unnestColumns.Has(pyLower(c)) {
+				columnSource[pyLower(c)] = unnestIdentifier
+			}
 		}
 	}
 
@@ -370,9 +359,10 @@ func snowflakeQualifyUnnestedColumns(expression *Expr) *Expr {
 			continue
 		}
 
-		table := columnSource[pyLower(column.Name())]
+		columnName := pyLower(column.Name())
+		table := columnSource[columnName]
 		if unnestIdentifier != nil && table == nil && scope.Sources.Len() == 1 &&
-			pyLower(column.Name()) != pyLower(unnestIdentifier.Name()) {
+			columnName != pyLower(unnestIdentifier.Name()) && columnName != offsetName {
 			unnestAncestor := column.FindAncestor(KUnnest, KSelect)
 			if unnestAncestor.IsA(KUnnest) {
 				ancestorIdentifier := lookupUnnest(unnestAncestor)
@@ -412,7 +402,7 @@ func snowflakeEliminateDotVariantLookup(expression *Expr) *Expr {
 		}
 
 		if len(unnestAliases) > 0 {
-			for c := range FindAllInScope(expression, KColumn) {
+			for c := range FindAllInScopeOpts(expression, true, KColumn) {
 				if unnestAliases.Has(c.TableName()) {
 					bracketLHS := c.ArgE("table")
 					bracketRHS := LiteralString(c.Name())
@@ -480,6 +470,7 @@ func customizeSnowflakeGenerator(d *Dialect) {
 	}
 	T[KArrayIntersect] = renameFunc("ARRAY_INTERSECTION")
 	T[KArrayOverlaps] = renameFunc("ARRAYS_OVERLAP")
+	T[KArraySort] = snowflakeArraySortSQL
 	T[KAtTimeZone] = func(g *Generator, e *Expr) string {
 		return g.fn("CONVERT_TIMEZONE", e.Arg("zone"), e.Arg("this"))
 	}
@@ -492,7 +483,6 @@ func customizeSnowflakeGenerator(d *Dialect) {
 	T[KBitwiseNot] = renameFunc("BITNOT")
 	T[KBitwiseLeftShift] = renameFunc("BITSHIFTLEFT")
 	T[KBitwiseRightShift] = renameFunc("BITSHIFTRIGHT")
-	T[KCreate] = transformPreprocess([]func(*Expr) *Expr{snowflakeFlattenStructuredTypesUnlessIceberg}, nil)
 	T[KCurrentTimestamp] = func(g *Generator, e *Expr) string {
 		if e.ArgB("sysdate") {
 			return g.fn("SYSDATE")
@@ -538,13 +528,21 @@ func customizeSnowflakeGenerator(d *Dialect) {
 		)
 	}
 	T[KDayOfMonth] = renameFunc("DAYOFMONTH")
-	T[KDayOfWeek] = renameFunc("DAYOFWEEK")
 	T[KDayOfWeekIso] = renameFunc("DAYOFWEEKISO")
 	T[KDayOfYear] = renameFunc("DAYOFYEAR")
 	T[KDotProduct] = renameFunc("VECTOR_INNER_PRODUCT")
 	T[KExplode] = renameFunc("FLATTEN")
 	T[KExtract] = func(g *Generator, e *Expr) string {
-		return g.fn("DATE_PART", mapDatePart(e.This(), g.d), e.Arg("expression"))
+		return g.fn("DATE_PART", g.extractDatePart(e.This()), e.Arg("expression"))
+	}
+	T[KFilter] = noFilterSQL
+	T[KInteractiveProperty] = func(g *Generator, e *Expr) string { return "INTERACTIVE" }
+	T[KNthValue] = nthValueFromSQL
+	T[KTemporaryProperty] = func(g *Generator, e *Expr) string {
+		if e.ArgB("scoped") {
+			return "SCOPED TEMPORARY"
+		}
+		return "TEMPORARY"
 	}
 	T[KCosineDistance] = renameFunc("VECTOR_COSINE_SIMILARITY")
 	T[KEuclideanDistance] = renameFunc("VECTOR_L2_DISTANCE")
@@ -707,8 +705,6 @@ func customizeSnowflakeGenerator(d *Dialect) {
 
 	// Method overrides (hooks) and dialect-only <key>_sql methods.
 	G.h.dynamicidentifierSQL = snowflakeDynamicidentifierSQL
-	G.methods[KSortArray] = snowflakeSortarraySQL
-	G.methods[KNthValue] = snowflakeNthvalueSQL
 	G.h.withProperties = snowflakeWithProperties
 	G.h.valuesSQL = snowflakeValuesSQL
 	G.h.datatypeSQL = snowflakeDatatypeSQL
@@ -747,7 +743,6 @@ func customizeSnowflakeGenerator(d *Dialect) {
 	G.methods[KSplitPart] = snowflakeSplitpartSQL
 	G.methods[KUniform] = snowflakeUniformSQL
 	G.h.windowSQL = snowflakeWindowSQL
-	G.h.filterSQL = snowflakeFilterSQL
 	G.h.withingroupSQL = snowflakeWithingroupSQL
 }
 
@@ -767,33 +762,6 @@ func snowflakeDynamicidentifierSQL(g *Generator, e *Expr) string {
 		return g.funcFull(this, "(", ")", false, args...)
 	}
 	return this
-}
-
-// sortarray_sql.
-func snowflakeSortarraySQL(g *Generator, e *Expr) string {
-	asc := e.ArgE("asc")
-	nullsFirst := e.ArgE("nulls_first")
-	if asc.Equal(Boolean(false)) && nullsFirst.Equal(Boolean(true)) {
-		nullsFirst = nil
-	}
-	return g.fn("ARRAY_SORT", e.Arg("this"), asc, nullsFirst)
-}
-
-// nthvalue_sql.
-func snowflakeNthvalueSQL(g *Generator, e *Expr) string {
-	result := g.fn("NTH_VALUE", e.Arg("this"), e.Arg("offset"))
-
-	fromFirst := e.Arg("from_first")
-
-	if fromFirst != nil {
-		if truthy(fromFirst) {
-			result = result + " FROM FIRST"
-		} else {
-			result = result + " FROM LAST"
-		}
-	}
-
-	return result
 }
 
 // with_properties.
@@ -1272,9 +1240,9 @@ func snowflakeDatesubSQL(g *Generator, e *Expr) string {
 
 // select_sql.
 func snowflakeSelectSQL(g *Generator, e *Expr) string {
-	limit := e.Arg("limit")
+	limit := e.ArgE("limit")
 	offset := e.Arg("offset")
-	if truthy(offset) && !truthy(limit) {
+	if truthy(offset) && (limit == nil || (limit.IsA(KLimit) && exprIsLimitAll(limit))) {
 		e.QueryLimit(Null(), false)
 	}
 	return g.baseSelectSQL(e)
@@ -1283,18 +1251,17 @@ func snowflakeSelectSQL(g *Generator, e *Expr) string {
 // createable_sql.
 func snowflakeCreateableSQL(g *Generator, e *Expr, locations propLocations) string {
 	isMaterialized := e.Find(KMaterializedProperty)
-	copyGrantsProperty := e.Find(KCopyGrantsProperty)
+	grantsProperty := e.Find(KCopyGrantsProperty, KIgnoreGrantsProperty)
 
-	if e.KindText() == "VIEW" && isMaterialized != nil && copyGrantsProperty != nil {
-		// For materialized views, COPY GRANTS is located *before* the columns list
-		// This is in contrast to normal views where COPY GRANTS is located *after* the columns list
-		// We default CopyGrantsProperty to POST_SCHEMA which means we need to output it POST_NAME if a materialized view is detected
+	if e.KindText() == "VIEW" && isMaterialized != nil && grantsProperty != nil {
+		// Materialized views require COPY/IGNORE GRANTS before the column list,
+		// whereas normal views use the default POST_SCHEMA location.
 		// ref: https://docs.snowflake.com/en/sql-reference/sql/create-materialized-view#syntax
 		// ref: https://docs.snowflake.com/en/sql-reference/sql/create-view#syntax
 		postSchemaProperties := locations[Loc_POST_SCHEMA]
 		idx := -1
 		for i, p := range postSchemaProperties {
-			if p.Equal(copyGrantsProperty) {
+			if p.Equal(grantsProperty) {
 				idx = i
 				break
 			}
@@ -1306,13 +1273,13 @@ func snowflakeCreateableSQL(g *Generator, e *Expr, locations propLocations) stri
 		locations[Loc_POST_SCHEMA] = postSchemaProperties
 
 		thisName := g.sqlKey(e.This(), "this")
-		copyGrants := g.sql(copyGrantsProperty)
+		grants := g.sql(grantsProperty)
 		thisSchema := g.schemaColumnsSQL(e.This())
 		if thisSchema != "" {
 			thisSchema = g.sep1() + thisSchema
 		}
 
-		return thisName + g.sep1() + copyGrants + thisSchema
+		return thisName + g.sep1() + grants + thisSchema
 	}
 
 	return g.baseCreateableSQL(e, locations)
@@ -1424,6 +1391,10 @@ func snowflakeModelattributeSQL(g *Generator, e *Expr) string {
 
 // format_sql.
 func snowflakeFormatSQL(g *Generator, e *Expr) string {
+	if e.ArgB("is_fmt") {
+		return g.baseFormatSQL(e)
+	}
+
 	if pyLower(e.Name()) == "%s" && len(e.Expressions()) == 1 {
 		return g.fn("TO_CHAR", e.Expressions()[0])
 	}
@@ -1480,76 +1451,6 @@ func snowflakeWindowSQL(g *Generator, e *Expr) string {
 		e.Set("spec", nil)
 	}
 	return g.baseWindowSQL(e)
-}
-
-// filter_sql.
-func snowflakeFilterSQL(g *Generator, e *Expr) string {
-	// Snowflake doesn't support FILTER (WHERE cond), so we rewrite it into an
-	// equivalent conditional aggregation, i.e. wrap the input values in an IFF
-	agg := e.This()
-	aggArg := agg.This()
-	cond := e.Expression().This()
-
-	if agg.IsA(KWithinGroup) {
-		// Ordered-set aggregates take their input from the ORDER BY key, so the
-		// condition has to wrap that instead of the aggregate's own argument
-		if aggArg.IsA(KMode, KPercentileCont, KPercentileDisc) {
-			for _, ordered := range agg.Expression().Expressions() {
-				key := ordered.This()
-				key.Replace(New(KIf, "this", cond.Copy(), "true", key.Copy()))
-			}
-
-			return g.sql(agg)
-		}
-
-		// Besides the percentile functions, these are the only functions Snowflake
-		// accepts WITHIN GROUP for, so anything else can't be rewritten correctly
-		if aggArg.IsA(KArrayAgg, KGroupConcat) {
-			aggArg = aggArg.This()
-		} else {
-			g.unsupported("Unable to rewrite FILTER into the aggregate's arguments")
-			return g.sql(agg)
-		}
-	}
-
-	// `COUNT(*/t.*) FILTER (WHERE cond)` counts qualifying rows, but a star can't be an IFF
-	// argument: `IFF(cond, *, NULL)` expands to multiple columns once the table has 2+ of
-	// them, which Snowflake rejects. Use its native COUNT_IF instead.
-	if agg.IsA(KCount) && aggArg.IsStar() {
-		return g.fn("COUNT_IF", cond)
-	}
-
-	// `DISTINCT` and `ORDER BY` are part of the aggregate's own argument list, so the
-	// condition has to wrap the values underneath them rather than the whole clause --
-	// `IFF(cond, DISTINCT x, NULL)` is not a call any dialect accepts.
-	if aggArg.IsA(KOrder) {
-		aggArg = aggArg.This()
-	}
-
-	var targets []*Expr
-	if aggArg.IsA(KDistinct) {
-		targets = aggArg.Expressions()
-	} else {
-		targets = []*Expr{aggArg}
-	}
-
-	for _, target := range targets {
-		// cond.copy() / target.copy() raise AttributeError on non-expressions (e.g. the raw
-		// function-name string of an Anonymous aggregate).
-		if cond == nil {
-			panic(&ValueError{Msg: fmt.Sprintf("'%s' object has no attribute 'copy'", pyTypeName(e.Expression().Arg("this")))})
-		}
-		if target == nil {
-			raw := any(nil)
-			if aggArg == nil {
-				raw = agg.Arg("this")
-			}
-			panic(&ValueError{Msg: fmt.Sprintf("'%s' object has no attribute 'copy'", pyTypeName(raw))})
-		}
-		target.Replace(New(KIf, "this", cond.Copy(), "true", target.Copy()))
-	}
-
-	return g.sql(agg)
 }
 
 // withingroup_sql.

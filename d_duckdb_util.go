@@ -79,16 +79,12 @@ func duckdbConvert(v any, copy bool) *Expr {
 
 // duckdbBinop mirrors Expr._binop(klass, other, reverse) (the Python operator overloads).
 func duckdbBinop(klass Kind, self *Expr, other any, reverse bool) *Expr {
-	this := self.Copy()
-	o := duckdbConvert(other, true)
-	if !this.IsA(klass) && !o.IsA(klass) {
-		this = wrapIfKind(this, KBinary)
-		o = wrapIfKind(o, KBinary)
-	}
+	left := self.Copy()
+	right := duckdbConvert(other, true)
 	if reverse {
-		return New(klass, "this", o, "expression", this)
+		left, right = right, left
 	}
-	return New(klass, "this", this, "expression", o)
+	return exprBinopRaw(klass, left, right)
 }
 
 func duckdbAdd(a *Expr, b any) *Expr    { return duckdbBinop(KAdd, a, b, false) }
@@ -99,7 +95,7 @@ func duckdbIntDiv(a *Expr, b any) *Expr { return duckdbBinop(KIntDiv, a, b, fals
 func duckdbMod(a *Expr, b any) *Expr    { return duckdbBinop(KMod, a, b, false) }
 func duckdbLT(a *Expr, b any) *Expr     { return duckdbBinop(KLT, a, b, false) }
 func duckdbEQ(a *Expr, b any) *Expr     { return duckdbBinop(KEQ, a, b, false) }
-func duckdbIs(a *Expr, b any) *Expr     { return duckdbBinop(KIs, a, b, false) }
+func duckdbIs(a *Expr, b any) *Expr     { return exprIs(a, duckdbConvert(b, true)) }
 
 // duckdbGetItem mirrors Expr.__getitem__ (a[index]).
 func duckdbGetItem(a *Expr, index any) *Expr {
@@ -142,13 +138,54 @@ func duckdbElse(c *Expr, condition any, copy bool) *Expr {
 	return instance
 }
 
+func isPlaceholderOperand(placeholder *Expr) bool {
+	parent := placeholder.Parent()
+	if parent.IsA(KBracket, KIn) {
+		return placeholder.ArgKey() == "this"
+	}
+	return parent.IsA(KAtTimeZone, KBetween, KBinary, KBitwiseNot, KIn, KNeg, KNot)
+}
+
+func placeholderTakesQuery(placeholder *Expr) bool {
+	parent := placeholder.Parent()
+	if parent.IsA(KIn) {
+		return placeholder.ArgKey() == "expressions" && len(parent.Expressions()) == 1
+	}
+	if parent.IsA(KFunc) {
+		count := 0
+		for range parent.IterExpressions(false) {
+			count++
+			if count > 1 {
+				return false
+			}
+		}
+		return count == 1
+	}
+	if parent.IsA(KTable) {
+		return parent.Parent().IsA(KCreate, KSubquery)
+	}
+	return parent == nil || parent.IsA(KCTE, KParen, KSetOperation)
+}
+
+func replacePlaceholderExpr(placeholder, expression *Expr) *Expr {
+	if expression.IsA(KQuery) && !expression.IsA(KSubquery) && !placeholderTakesQuery(placeholder) {
+		return expression.QuerySubquery(nil, false)
+	}
+	if isPlaceholderOperand(placeholder) &&
+		expression.IsA(KAtTimeZone, KBetween, KBinary, KBitwiseNot, KIn, KNeg, KNot) &&
+		!expression.IsA(KDot) {
+		return New(KParen, "this", expression)
+	}
+	return expression
+}
+
 // duckdbReplacePlaceholders mirrors exp.replace_placeholders(expression, **kwargs).
 func duckdbReplacePlaceholders(expression *Expr, kwargs map[string]*Expr) *Expr {
 	return expression.Transform(func(node *Expr) *Expr {
 		if node.IsA(KPlaceholder) {
-			if name := node.ThisS(); name != "" {
+			if name := node.Name(); name != "" {
 				if newName, ok := kwargs[name]; ok && newName != nil {
-					return newName
+					return replacePlaceholderExpr(node, newName.Copy())
 				}
 			}
 		}
@@ -485,13 +522,24 @@ var (
         END
         `)
 
+	// The default `IN (SELECT UNNEST(...))` rewrite creates a correlated subquery
+	// that DuckDB rejects inside non-inner joins, so a CASE expression is used instead.
+	duckdbInUnnestTemplate = duckdbTemplate(`
+        CASE
+            WHEN :arr IS NULL OR ARRAY_LENGTH(:arr) = 0 THEN FALSE
+            WHEN ARRAY_CONTAINS(:arr, :value) THEN TRUE
+            WHEN :value IS NULL OR ARRAY_LENGTH(:arr) <> LIST_COUNT(:arr) THEN NULL
+            ELSE FALSE
+        END
+        `)
+
 	duckdbUUIDV5Template = duckdbTemplate(`
         (SELECT
             LOWER(
                 SUBSTR(h, 1, 8) || '-' ||
                 SUBSTR(h, 9, 4) || '-' ||
                 '5' || SUBSTR(h, 14, 3) || '-' ||
-                FORMAT('{:02x}', CAST('0x' || SUBSTR(h, 17, 2) AS INT) & 63 | 128) || SUBSTR(h, 19, 2) || '-' ||
+                PRINTF('%02x', CAST('0x' || SUBSTR(h, 17, 2) AS INT) & 63 | 128) || SUBSTR(h, 19, 2) || '-' ||
                 SUBSTR(h, 21, 12)
             )
         FROM (

@@ -142,7 +142,7 @@ func fabricCastSQL(g *Generator, e *Expr, safePrefix string) string {
 func fabricAttimezoneSQL(g *Generator, e *Expr) string {
 	// Wrap the AT TIME ZONE expression in a cast to DATETIME2 if it contains a TIMESTAMPTZ
 	// https://learn.microsoft.com/en-us/sql/t-sql/data-types/datetimeoffset-transact-sql#microsoft-fabric-support
-	timestamptzCast := e.Find(KCast)
+	timestamptzCast := FindInScope(e, KCast)
 	if timestamptzCast != nil && DataTypeIsType(timestamptzCast.ArgE("to"), []any{DT_TIMESTAMPTZ}, false) {
 		// Get the precision from the original TIMESTAMPTZ cast and cap it to 6
 		dataType := timestamptzCast.ArgE("to")
@@ -155,6 +155,12 @@ func fabricAttimezoneSQL(g *Generator, e *Expr) string {
 
 		// Generate the AT TIME ZONE expression (which will handle the inner cast conversion)
 		atTimeZoneSQL := g.baseAttimezoneSQL(e)
+
+		// Don't wrap again if it's already cast to DATETIME2, e.g. when re-parsing our own output
+		parent := e.Parent()
+		if parent != nil && parent.IsA(KCast) && DataTypeIsType(parent.ArgE("to"), []any{DT_DATETIME2}, false) {
+			return atTimeZoneSQL
+		}
 
 		// Wrap it in an outer cast to DATETIME2
 		return "CAST(" + atTimeZoneSQL + " AS DATETIME2(" + precision + "))"
@@ -204,15 +210,5 @@ func fabricUnixtotimeSQL(g *Generator, e *Expr) string {
 
 // tsqlBinop mirrors Expr._binop(klass, other) for expression operands (e.g. `a * b`).
 func tsqlBinop(klass Kind, self *Expr, other *Expr) *Expr {
-	this := self.Copy()
-	o := other.Copy()
-	if !this.IsA(klass) && !o.IsA(klass) {
-		if this.IsA(KBinary) {
-			this = New(KParen, "this", this)
-		}
-		if o.IsA(KBinary) {
-			o = New(KParen, "this", o)
-		}
-	}
-	return New(klass, "this", this, "expression", o)
+	return exprBinop(klass, self, other)
 }

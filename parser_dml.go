@@ -76,7 +76,10 @@ func (p *Parser) baseParseDescribe() *Expr {
 
 // _parse_multitable_inserts (parser.py L3474).
 func (p *Parser) parseMultitableInserts(comments []string) *Expr {
-	kind := upperText(p.prev)
+	return p.parseMultitableInsertsWithKind(comments, upperText(p.prev))
+}
+
+func (p *Parser) parseMultitableInsertsWithKind(comments []string, kind string) *Expr {
 	expressions := []*Expr{}
 
 	parseConditionalInsert := func() *Expr {
@@ -142,6 +145,11 @@ func (p *Parser) parseInsert() *Expr {
 			return p.parseMultitableInserts(comments)
 		}
 
+		// Oracle's conditional form defaults to ALL when the keyword is omitted
+		if p.matchNoAdvance(TK_WHEN) {
+			return p.parseMultitableInsertsWithKind(comments, "ALL")
+		}
+
 		if p.match(TK_OR) {
 			// alternative = self._match_texts(self.INSERT_ALTERNATIVES) and self._prev.text
 			if p.matchTextSet(p.s.INSERT_ALTERNATIVES) {
@@ -164,16 +172,57 @@ func (p *Parser) parseInsert() *Expr {
 		}
 	}
 
+	// MySQL's INSERT ... SET is normalized into the INSERT ... (cols) VALUES (vals) variant
+	var setValues *Expr
+	if p.match(TK_SET) {
+		var columns, values []*Expr
+		parseSetAssignment := func() *Expr {
+			target := p.parseColumn()
+			if target.IsA(KColumn) && p.match(TK_EQ) {
+				var value *Expr
+				if p.d.S.SUPPORTS_VALUES_DEFAULT && p.match(TK_DEFAULT) {
+					value = VarExpr(upperText(p.prev))
+				} else {
+					value = p.parseDisjunction()
+				}
+				if value != nil {
+					columns = append(columns, target.This())
+					values = append(values, value)
+					return value
+				}
+			}
+			p.raiseError("Expected column assignment in INSERT ... SET", nil)
+			return nil
+		}
+		p.parseCSV(parseSetAssignment, TK_COMMA)
+		this = p.expression(New(KSchema, "this", this, "expressions", columns))
+		setValues = p.expression(New(
+			KValues,
+			"expressions", []*Expr{New(KTuple, "expressions", values)},
+			"alias", p.parseTableAlias(nil),
+		))
+	}
+
 	returning := p.parseReturning() // TSQL allows RETURNING before source
 
 	stored := chunkBAndE(p.matchTextSeq("STORED"), p.parseStored)
 	byName := p.matchTextSeq("BY", "NAME")
 	exists := p.parseExists(false)
-	where := chunkBAndE(p.matchPair(TK_REPLACE, TK_WHERE), p.parseDisjunction)
+	var replaceWhere, replaceUsing any
+	if p.match(TK_REPLACE) {
+		if p.match(TK_WHERE) {
+			replaceWhere = p.parseDisjunction()
+		} else if p.match(TK_USING) {
+			replaceUsing = p.parseUsingIdentifiers()
+		}
+	}
 	partition := chunkBAndE(p.match(TK_PARTITION_BY), p.parsePartitionedBy)
 	settings := chunkBAndE(p.matchTextSeq("SETTINGS"), p.parseSettingsProperty)
 	default_ := p.matchTextSeq("DEFAULT", "VALUES")
-	expression := p.parseDerivedTableValues()
+	expression := setValues
+	if expression == nil {
+		expression = p.parseDerivedTableValuesOpts(true)
+	}
 	if expression == nil {
 		expression = p.parseDdlSelect()
 	}
@@ -193,7 +242,8 @@ func (p *Parser) parseInsert() *Expr {
 		"stored", stored,
 		"by_name", byName,
 		"exists", exists,
-		"where", where,
+		"where", replaceWhere,
+		"using", replaceUsing,
 		"partition", partition,
 		"settings", settings,
 		"default", default_,
@@ -210,8 +260,13 @@ func (p *Parser) parseInsert() *Expr {
 // _parse_insert_table (parser.py L3571).
 func (p *Parser) baseParseInsertTable() *Expr {
 	this := p.parseTable(true, false, nil, false, false, true, false)
-	if this.IsA(KTable) && p.matchNoAdvance(TK_ALIAS) {
-		this.Set("alias", p.parseTableAlias(nil))
+	if this.IsA(KTable) && p.match(TK_ALIAS) {
+		// The column list after the alias belongs to the INSERT: INSERT INTO t AS s (a, b)
+		alias := p.parseIdVar(true, nil)
+		if alias != nil {
+			this.Set("alias", p.expressionC(New(KTableAlias, "this", alias), alias.PopComments()))
+		}
+		return p.parseSchema(this)
 	}
 	return this
 }
@@ -253,7 +308,7 @@ func (p *Parser) parseOnConflict() *Expr {
 	var expressions any
 	if p.prev.Type == TK_UPDATE {
 		p.match(TK_SET)
-		expressions = p.parseCSV(p.parseEquality, TK_COMMA)
+		expressions = p.parseCSV(p.parseUpdateAssignment, TK_COMMA)
 	}
 
 	where := p.parseWhere(false)
@@ -387,6 +442,10 @@ func (p *Parser) parseLoad() *Expr {
 
 // _parse_delete (parser.py L3707).
 func (p *Parser) parseDelete() *Expr {
+	return p.parseDeleteOpts(nil)
+}
+
+func (p *Parser) parseDeleteOpts(aliasTokens *TokenSet) *Expr {
 	hint := p.parseHint()
 
 	// This handles MySQL's "Multiple-Table Syntax"
@@ -394,7 +453,7 @@ func (p *Parser) parseDelete() *Expr {
 	var tables any
 	if !p.matchNoAdvance(TK_FROM) {
 		if ts := p.parseCSV(func() *Expr {
-			return p.parseTable(false, false, nil, false, false, false, false)
+			return p.parseTable(false, false, aliasTokens, false, false, false, false)
 		}, TK_COMMA); len(ts) > 0 {
 			tables = ts
 		}
@@ -403,7 +462,7 @@ func (p *Parser) parseDelete() *Expr {
 	returning := p.parseReturning()
 
 	this := chunkBAndE(p.match(TK_FROM), func() *Expr {
-		return p.parseTable(false, true, nil, false, false, false, false)
+		return p.parseTable(false, true, aliasTokens, false, false, false, false)
 	})
 	var using any = false
 	if p.match(TK_USING) {
@@ -433,15 +492,31 @@ func (p *Parser) parseDelete() *Expr {
 	))
 }
 
+// _parse_update_assignment (parser.py).
+func (p *Parser) parseUpdateAssignment() *Expr {
+	this := p.parseComparison()
+	if p.match(TK_EQ) {
+		comments := p.prevComments
+		this = p.expressionC(New(KEQ, "this", this, "expression", p.parseDisjunction()), comments)
+	}
+	return this
+}
+
 // _parse_update (parser.py L3733).
 func (p *Parser) baseParseUpdate() *Expr {
-	hint := p.parseHint()
 	kwargs := &chunkBKwargs{}
-	kwargs.set("hint", hint)
+	kwargs.set("hint", p.parseHint())
+	if (p.d.S.SUPPORTS_UPDATE_OR || p.d.Name == "") && p.match(TK_OR) {
+		if p.matchTextSet(p.s.CONFLICT_ALGORITHMS) {
+			kwargs.set("alternative", upperText(p.prev))
+		} else {
+			p.raiseError("Expected conflict resolution algorithm after UPDATE OR", nil)
+		}
+	}
 	kwargs.set("this", p.parseTable(false, true, &p.s.UPDATE_ALIAS_TOKENS, false, false, false, false))
 	for p.curr.ok() {
 		if p.match(TK_SET) {
-			kwargs.set("expressions", p.parseCSV(p.parseEquality, TK_COMMA))
+			kwargs.set("expressions", p.parseCSV(p.parseUpdateAssignment, TK_COMMA))
 		} else if p.matchNoAdvance(TK_RETURNING) {
 			kwargs.set("returning", p.parseReturning())
 		} else if p.matchNoAdvance(TK_FROM) {

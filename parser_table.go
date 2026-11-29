@@ -272,10 +272,17 @@ func (p *Parser) parseMatchRecognize() *Expr {
 			text += " PAST LAST ROW"
 		} else if p.matchTextSeq("TO", "NEXT", "ROW") {
 			text += " TO NEXT ROW"
-		} else if p.matchTextSeq("TO", "FIRST") {
-			text += " TO FIRST " + chunkCAdvanceAnyText(p)
-		} else if p.matchTextSeq("TO", "LAST") {
-			text += " TO LAST " + chunkCAdvanceAnyText(p)
+		} else if p.matchTextSeq("TO", "FIRST") || p.matchTextSeq("TO", "LAST") {
+			direction := upperText(p.prev)
+			patternVar := p.advanceAny(false)
+			if !patternVar.ok() {
+				p.raiseError("Expecting pattern variable after AFTER MATCH SKIP TO "+direction, nil)
+			}
+			if patternVar.ok() {
+				text += " TO " + direction + " " + patternVar.Text
+			} else {
+				text += " TO " + direction + " "
+			}
 		}
 		after = VarExpr(text)
 	}
@@ -463,7 +470,7 @@ func (p *Parser) baseParseJoin(skipJoinToken bool, parseBracket bool, aliasToken
 
 	index := p.index
 	method, side, kind := p.parseJoinParts()
-	directed := p.matchTextSeq("DIRECTED")
+	directed := p.s.SUPPORTS_DIRECTED_JOIN && p.matchTextSeq("DIRECTED")
 	hint := ""
 	if p.matchTextSet(p.s.JOIN_HINTS) {
 		hint = p.prev.Text
@@ -565,6 +572,16 @@ func (p *Parser) baseParseJoin(skipJoinToken bool, parseBracket bool, aliasToken
 		kwargs.set("directed", directed)
 	}
 
+	if join &&
+		!truthy(kwargs.get("on")) &&
+		!truthy(kwargs.get("using")) &&
+		!truthy(kwargs.get("side")) &&
+		!truthy(kwargs.get("kind")) &&
+		!truthy(kwargs.get("method")) &&
+		!truthy(kwargs.get("nearest")) {
+		kwargs.set("kind", "CROSS")
+	}
+
 	return p.expressionC(New(KJoin, kwargs.kv()...), comments)
 }
 
@@ -586,7 +603,7 @@ func (p *Parser) parseOpclass() *Expr {
 // _parse_index_params (parser.py L4602).
 func (p *Parser) parseIndexParams() *Expr {
 	var using *Expr
-	if p.match(TK_USING) {
+	if !p.matchTextSeqNoAdvance("USING", "INDEX", "TABLESPACE") && p.match(TK_USING) {
 		using = p.parseVar(true, nil, false)
 	}
 
@@ -605,8 +622,8 @@ func (p *Parser) parseIndexParams() *Expr {
 		withStorage = p.parseWrappedProperties()
 	}
 	var tablespace *Expr
-	if p.matchTextSeq("USING", "INDEX", "TABLESPACE") {
-		tablespace = p.parseVar(true, nil, false)
+	if p.matchTextSeq("USING", "INDEX", "TABLESPACE") || p.matchTextSeq("TABLESPACE") {
+		tablespace = p.parseIdVar(true, nil)
 	}
 	where := p.parseWhere(false)
 
@@ -723,13 +740,21 @@ func (p *Parser) baseParseTablePart(schema bool) *Expr {
 	return p.parsePlaceholder()
 }
 
-// _parse_table_parts_fast (parser.py L4701).
+// _parse_table_parts_fast (parser.py L5109).
 func (p *Parser) parseTablePartsFast() *Expr {
+	return p.parseTablePartsFastOpts(false)
+}
+
+func (p *Parser) parseTablePartsFastOpts(allowKeywords bool) *Expr {
 	index := p.index
+	identifierTokens := p.s.IDENTIFIER_TOKENS
+	if allowKeywords {
+		identifierTokens = p.s.ID_VAR_TOKENS
+	}
 	var parts []*Expr // None until the first part
 	var allComments []string
 
-	for p.matchSet(p.s.IDENTIFIER_TOKENS) {
+	for p.matchSet(identifierTokens) {
 		token := p.prev
 		comments := p.prevComments
 
@@ -741,13 +766,17 @@ func (p *Parser) parseTablePartsFast() *Expr {
 				p.retreat(index)
 				return nil
 			}
-		} else if !p.s.IDENTIFIER_TOKENS.Has(currTT) {
+		} else if !identifierTokens.Has(currTT) {
 			p.retreat(index)
 			return nil
 		}
 
 		if parts == nil {
 			parts = []*Expr{}
+		}
+
+		if hasDot && len(p.prevComments) > 0 {
+			comments = append(append([]string{}, comments...), p.prevComments...)
 		}
 
 		if len(comments) > 0 {
@@ -770,6 +799,15 @@ func (p *Parser) parseTablePartsFast() *Expr {
 
 	if parts == nil {
 		return nil
+	}
+
+	if allowKeywords {
+		// A compound keyword such as ADD FILE can only be used as a name when quoted.
+		for _, part := range parts {
+			if !part.ArgB("quoted") && len(strings.Fields(part.Name())) != 1 {
+				return nil
+			}
+		}
 	}
 
 	n := len(parts)
@@ -806,7 +844,7 @@ func (p *Parser) baseParseTableParts(schema bool, isDbReference bool, wildcard b
 	var catalog, db any
 	var table any = chunkCAnyExpr(p.parseTablePart(schema))
 
-	for p.match(TK_DOT) {
+	for func() bool { te, _ := table.(*Expr); return p.matchExpr(TK_DOT, te) }() {
 		if truthy(catalog) {
 			// This allows nesting the table in arbitrarily many dot expressions if needed
 			table = p.expression(New(KDot, "this", table, "expression", p.parseTablePart(schema)))
@@ -922,6 +960,7 @@ func (p *Parser) baseParseTable(schema bool, joins bool, aliasTokens *TokenSet, 
 	}
 
 	if values := p.parseDerivedTableValues(); values != nil {
+		values.Set("pivots", chunkCOptList(p.parsePivots()))
 		return values
 	}
 
@@ -990,6 +1029,9 @@ func (p *Parser) baseParseTable(schema bool, joins bool, aliasTokens *TokenSet, 
 
 	if p.d.S.ALIAS_POST_TABLESAMPLE {
 		this.Set("sample", p.parseTableSample(false))
+		if truthy(this.Arg("sample")) && p.d.S.ALIAS_POST_VERSION && !truthy(this.Arg("version")) {
+			this.Set("version", p.parseVersion())
+		}
 	}
 
 	alias := p.parseTableAlias(p.chunkCAliasTokensOr(aliasTokens))
@@ -1042,17 +1084,33 @@ func (p *Parser) baseParseTable(schema bool, joins bool, aliasTokens *TokenSet, 
 		this.Set("alias", p.parseTableAlias(nil))
 	}
 
+	// TABLE(<tvf>) is parsed into a Table wrapping exp.TableFromRows, so we
+	// hoist the table args onto the latter and return it instead
+	if this.IsA(KTable) && this.This().IsA(KTableFromRows) {
+		tableFromRows := this.This()
+		for _, at := range KTableFromRows.ArgTypes() {
+			if at.name != "this" {
+				tableFromRows.Set(at.name, this.Arg(at.name))
+			}
+		}
+		this = tableFromRows
+	}
+
 	return this
 }
 
-// _parse_version (parser.py L4975).
+// _parse_version (parser.py L5411).
 func (p *Parser) parseVersion() *Expr {
 	var this string
-	if p.match(TK_TIMESTAMP_SNAPSHOT) {
-		this = "TIMESTAMP"
-	} else if p.match(TK_VERSION_SNAPSHOT) {
-		this = "VERSION"
-	} else {
+	matched := false
+	for _, vp := range p.d.P.VERSION_PHRASES {
+		if p.matchTextSeq(vp.Words...) {
+			this = vp.Value
+			matched = true
+			break
+		}
+	}
+	if !matched {
 		return nil
 	}
 
@@ -1073,7 +1131,7 @@ func (p *Parser) parseVersion() *Expr {
 	} else {
 		p.matchTextSeq("AS", "OF")
 		kind = "AS OF"
-		expression = p.parseType(true, false)
+		expression = p.parseBitwise()
 	}
 
 	return p.expression(New(KVersion, "this", this, "expression", expression, "kind", kind))
@@ -1135,6 +1193,7 @@ func (p *Parser) baseParseUnnest(withAlias bool) *Expr {
 
 	expressions := p.parseWrappedCSV(p.parseEquality, TK_COMMA, false)
 	var offset any = p.matchPair(TK_WITH, TK_ORDINALITY) // bool | Expr
+	var offsetBase any
 
 	var alias *Expr
 	if withAlias {
@@ -1160,6 +1219,7 @@ func (p *Parser) baseParseUnnest(withAlias bool) *Expr {
 	}
 
 	if !truthy(offset) && p.matchPair(TK_WITH, TK_OFFSET) {
+		offsetBase = 0
 		p.match(TK_ALIAS)
 		o := p.parseIdVar(false, &p.s.UNNEST_OFFSET_ALIAS_TOKENS)
 		if o == nil {
@@ -1168,14 +1228,18 @@ func (p *Parser) baseParseUnnest(withAlias bool) *Expr {
 		offset = o
 	}
 
-	return p.expression(New(KUnnest, "expressions", expressions, "alias", alias, "offset", offset))
+	return p.expression(New(KUnnest, "expressions", expressions, "alias", alias, "offset", offset, "offset_base", offsetBase))
 }
 
-// _parse_derived_table_values (parser.py L5073).
+// _parse_derived_table_values (parser.py L5517).
 func (p *Parser) parseDerivedTableValues() *Expr {
+	return p.parseDerivedTableValuesOpts(false)
+}
+
+func (p *Parser) parseDerivedTableValuesOpts(allowValueSynonym bool) *Expr {
 	isDerived := p.matchPair(TK_L_PAREN, TK_VALUES)
 	// ClickHouse's `FORMAT Values` is equivalent to `VALUES`
-	if !isDerived && !(p.matchTextSeq("VALUES") || p.matchTextSeq("FORMAT", "VALUES")) {
+	if !isDerived && !(p.matchTextSeq("VALUES") || p.matchTextSeq("FORMAT", "VALUES") || (allowValueSynonym && p.matchTextSeq("VALUE"))) {
 		return nil
 	}
 
@@ -1212,7 +1276,7 @@ func (p *Parser) baseParseTableSample(asModifier bool) *Expr {
 	} else {
 		expressions = nil
 		if p.matchNoAdvance(TK_NUMBER) {
-			num = p.parseFactor()
+			num = p.parseFactorOpts(false)
 		} else {
 			num = p.parsePrimary()
 			if num == nil {
@@ -1412,7 +1476,7 @@ func (p *Parser) baseParsePivotAggregation() *Expr {
 }
 
 // _parse_pivot (parser.py L5248).
-func (p *Parser) parsePivot() *Expr {
+func (p *Parser) baseParsePivot() *Expr {
 	index := p.index
 	var includeNulls any // bool | None
 	var unpivot bool
@@ -1493,6 +1557,8 @@ func (p *Parser) parsePivot() *Expr {
 				pivotField.Set("this", chunkCUnpivotTarget(pivotField.This()))
 			}
 		}
+
+		pivot.Set("value_columns_first", p.s.UNPIVOT_VALUE_COLUMNS_FIRST)
 	}
 
 	if !p.matchAnyNoAdvance(TK_PIVOT, TK_UNPIVOT) {
@@ -1501,6 +1567,7 @@ func (p *Parser) parsePivot() *Expr {
 
 	if !unpivot {
 		names := p.pivotColumnNames(expressions)
+		hasPrefix := len(names) > 0 && p.s.PREFIXED_PIVOT_COLUMNS
 
 		columns := []*Expr{}
 		var allFields [][]string
@@ -1514,11 +1581,7 @@ func (p *Parser) parsePivot() *Expr {
 
 			fieldNames := []string{}
 			for _, fld := range pivotFieldExpressions {
-				if p.s.IDENTIFY_PIVOT_STRINGS {
-					fieldNames = append(fieldNames, exprSQL(fld))
-				} else {
-					fieldNames = append(fieldNames, fld.AliasOrName())
-				}
+				fieldNames = append(fieldNames, p.pivotColumnValueName(fld, hasPrefix))
 			}
 			allFields = append(allFields, fieldNames)
 		}
@@ -1532,7 +1595,7 @@ func (p *Parser) parsePivot() *Expr {
 			// e.g PIVOT(sum(...) as total FOR year IN (2000, 2010) FOR country IN ('NL', 'US'))
 			// generates the product between [[2000, 2010], ['NL', 'US'], ['total']]
 			for _, fldParts := range chunkCProduct(allFields) {
-				if len(names) > 0 && p.s.PREFIXED_PIVOT_COLUMNS {
+				if hasPrefix {
 					// Move the "name" to the front of the list
 					last := fldParts[len(fldParts)-1]
 					fldParts = append([]string{last}, fldParts[:len(fldParts)-1]...)
@@ -1551,7 +1614,7 @@ func (p *Parser) parsePivot() *Expr {
 	return pivot
 }
 
-// _pivot_column_names (parser.py L5359).
+// _pivot_column_names (parser.py L5804).
 func (p *Parser) basePivotColumnNames(aggregations []*Expr) []string {
 	out := []string{}
 	for _, agg := range aggregations {
@@ -1560,4 +1623,12 @@ func (p *Parser) basePivotColumnNames(aggregations []*Expr) []string {
 		}
 	}
 	return out
+}
+
+// _pivot_column_value_name (parser.py L5807).
+func (p *Parser) basePivotColumnValueName(field *Expr, hasPrefix bool) string {
+	if p.s.IDENTIFY_PIVOT_STRINGS && !field.IsA(KPivotAlias) {
+		return exprSQL(field)
+	}
+	return field.AliasOrName()
 }

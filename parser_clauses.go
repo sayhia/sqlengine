@@ -42,31 +42,32 @@ func (p *Parser) parseGroup(skipGroupByToken bool) *Expr {
 		elements.set("all", false)
 	}
 
-	if p.matchSetNoAdvance(p.s.QUERY_MODIFIER_TOKENS) {
-		return p.expressionC(New(KGroup, elements.kv()...), comments)
-	}
-
 	for {
-		index := p.index
+		// Stop before consuming modifier tokens like LIMIT, OFFSET and WINDOW,
+		// which are also valid identifiers
+		if p.matchSetNoAdvance(p.s.QUERY_MODIFIER_TOKENS) {
+			break
+		}
 
-		elements.extendList("expressions", p.parseCSV(func() *Expr {
-			if p.matchAnyNoAdvance(TK_CUBE, TK_ROLLUP) {
-				return nil
-			}
-			return p.parseDisjunction()
-		}, TK_COMMA))
+		elements.extendList("expressions", p.parseCSV(p.parseGroupingElement, TK_COMMA))
 
 		beforeWithIndex := p.index
-		withPrefix := p.match(TK_WITH)
+		withMatched := p.match(TK_WITH)
+		var cubeOrRollup *Expr
+		if withMatched {
+			cubeOrRollup = p.parseCubeOrRollup(true)
+		}
 
-		if cubeOrRollup := p.parseCubeOrRollup(withPrefix); cubeOrRollup != nil {
+		if withMatched && cubeOrRollup != nil {
 			key := "cube"
 			if cubeOrRollup.IsA(KRollup) {
 				key = "rollup"
 			}
 			elements.appendList(key, cubeOrRollup)
 		} else if groupingSets := p.parseGroupingSets(); groupingSets != nil {
+			// Hive-style suffix syntax: GROUP BY a, b GROUPING SETS (...)
 			elements.appendList("grouping_sets", groupingSets)
+			break
 		} else if p.matchTextSeq("TOTALS") {
 			elements.set("totals", true)
 		}
@@ -75,13 +76,20 @@ func (p *Parser) parseGroup(skipGroupByToken bool) *Expr {
 			p.retreat(beforeWithIndex)
 			break
 		}
-
-		if index == p.index {
-			break
-		}
 	}
 
 	return p.expressionC(New(KGroup, elements.kv()...), comments)
+}
+
+// _parse_grouping_element (parser.py).
+func (p *Parser) parseGroupingElement() *Expr {
+	if p.s.SUPPORTS_GROUP_BY_AUTO && p.matchTextSeq("AUTO") {
+		return p.expression(New(KVar, "this", "AUTO"))
+	}
+	return exprOr(
+		exprOr(p.parseGroupingSets(), func() *Expr { return p.parseCubeOrRollup(false) }),
+		p.parseDisjunction,
+	)
 }
 
 // _parse_cube_or_rollup (parser.py L5430).
@@ -164,7 +172,7 @@ func (p *Parser) parseConnect(skipStartToken bool) *Expr {
 	var start *Expr
 	if skipStartToken {
 		start = nil
-	} else if p.match(TK_START_WITH) {
+	} else if p.matchTextSeq("START", "WITH") {
 		start = p.parseDisjunction()
 	} else {
 		return nil
@@ -174,7 +182,7 @@ func (p *Parser) parseConnect(skipStartToken bool) *Expr {
 	nocycle := p.matchTextSeq("NOCYCLE")
 	connect := p.parseConnectWithPrior()
 
-	if start == nil && p.match(TK_START_WITH) {
+	if start == nil && p.matchTextSeq("START", "WITH") {
 		start = p.parseDisjunction()
 	}
 
@@ -200,6 +208,10 @@ func (p *Parser) parseInterpolate() []*Expr {
 
 // _parse_order (parser.py L5502).
 func (p *Parser) parseOrder(this *Expr, skipOrderToken bool) *Expr {
+	return p.parseOrderOpts(this, skipOrderToken, true)
+}
+
+func (p *Parser) parseOrderOpts(this *Expr, skipOrderToken, allowAll bool) *Expr {
 	var siblings any // True | None
 	if !skipOrderToken && !p.match(TK_ORDER_BY) {
 		if !p.match(TK_ORDER_SIBLINGS_BY) {
@@ -210,10 +222,14 @@ func (p *Parser) parseOrder(this *Expr, skipOrderToken bool) *Expr {
 	}
 
 	comments := p.prevComments
+	parseElem := func() *Expr { return p.parseOrdered(nil) }
+	if allowAll {
+		parseElem = p.parseOrderedWithAll
+	}
 	return p.expressionC(New(
 		KOrder,
 		"this", this,
-		"expressions", p.parseCSV(func() *Expr { return p.parseOrdered(nil) }, TK_COMMA),
+		"expressions", p.parseCSV(parseElem, TK_COMMA),
 		"siblings", siblings,
 	), comments)
 }
@@ -226,6 +242,27 @@ func (p *Parser) parseSort(expClass Kind, token TokenType) *Expr {
 	return p.expression(New(expClass, "expressions", p.parseCSV(func() *Expr { return p.parseOrdered(nil) }, TK_COMMA)))
 }
 
+// _parse_ordered_with_all (parser.py).
+func (p *Parser) parseOrderedWithAll() *Expr {
+	token := p.curr
+	startsWithAll := token.Type == TK_ALL && p.prev.Type != TK_COMMA
+	ordered := p.parseOrdered(nil)
+	if startsWithAll &&
+		p.d.S.SUPPORTS_ORDER_BY_ALL &&
+		ordered != nil &&
+		ordered.This().IsA(KColumn) &&
+		ordered.This().TableName() == "" &&
+		p.curr.Type != TK_COMMA {
+		allExpr := New(KVar, "this", "ALL")
+		allExpr.updatePositionsTok(token)
+		if cs := ordered.This().Comments(); len(cs) > 0 {
+			allExpr.AddComments(cs, false)
+		}
+		ordered.Set("this", allExpr)
+	}
+	return ordered
+}
+
 // _parse_ordered (parser.py L5527).
 func (p *Parser) parseOrdered(parseMethod func() *Expr) *Expr {
 	var this *Expr
@@ -236,10 +273,6 @@ func (p *Parser) parseOrdered(parseMethod func() *Expr) *Expr {
 	}
 	if this == nil {
 		return nil
-	}
-
-	if pyUpper(this.Name()) == "ALL" && p.d.S.SUPPORTS_ORDER_BY_ALL {
-		this = VarExpr("ALL")
 	}
 
 	asc := p.match(TK_ASC)
@@ -267,36 +300,37 @@ func (p *Parser) parseOrdered(parseMethod func() *Expr) *Expr {
 		nullsFirst = true
 	}
 
-	var withFill *Expr
-	if p.matchTextSeq("WITH", "FILL") {
-		var from, to, step any = false, false, false
-		if p.match(TK_FROM) {
-			from = chunkCAnyExpr(p.parseBitwise())
-		}
-		if p.matchTextSeq("TO") {
-			to = chunkCAnyExpr(p.parseBitwise())
-		}
-		if p.matchTextSeq("STEP") {
-			step = chunkCAnyExpr(p.parseBitwise())
-		}
-		withFill = p.expression(New(
-			KWithFill,
-			"from_", from,
-			"to", to,
-			"step", step,
-			"interpolate", chunkCOptList(p.parseInterpolate()),
-		))
-	} else {
-		withFill = nil
-	}
+	return p.expression(New(KOrdered, "this", this, "desc", desc, "nulls_first", nullsFirst, "with_fill", p.parseWithFill()))
+}
 
-	return p.expression(New(KOrdered, "this", this, "desc", desc, "nulls_first", nullsFirst, "with_fill", withFill))
+// _parse_with_fill (parser.py).
+func (p *Parser) parseWithFill() *Expr {
+	if !p.matchTextSeq("WITH", "FILL") {
+		return nil
+	}
+	var from, to, step any = false, false, false
+	if p.match(TK_FROM) {
+		from = chunkCAnyExpr(p.parseBitwise())
+	}
+	if p.matchTextSeq("TO") {
+		to = chunkCAnyExpr(p.parseBitwise())
+	}
+	if p.matchTextSeq("STEP") {
+		step = chunkCAnyExpr(p.parseBitwise())
+	}
+	return p.expression(New(
+		KWithFill,
+		"from_", from,
+		"to", to,
+		"step", step,
+		"interpolate", chunkCOptList(p.parseInterpolate()),
+	))
 }
 
 // _parse_limit_options (parser.py L5572).
 func (p *Parser) parseLimitOptions() *Expr {
 	percent := p.matchAny(TK_PERCENT, TK_MOD)
-	rows := p.matchAny(TK_ROW, TK_ROWS)
+	rows := p.matchTexts("ROW", "ROWS")
 	p.matchTextSeq("ONLY")
 	withTies := p.matchTextSeq("WITH", "TIES")
 
@@ -308,7 +342,7 @@ func (p *Parser) parseLimitOptions() *Expr {
 }
 
 // _parse_limit (parser.py L5583).
-func (p *Parser) parseLimit(this *Expr, top bool, skipLimitToken bool) *Expr {
+func (p *Parser) baseParseLimit(this *Expr, top bool, skipLimitToken bool) *Expr {
 	limitToken := TK_LIMIT
 	if top {
 		limitToken = TK_TOP
@@ -332,29 +366,21 @@ func (p *Parser) parseLimit(this *Expr, top bool, skipLimitToken bool) *Expr {
 			}
 		} else {
 			if p.d.S.SUPPORTS_LIMIT_ALL && p.match(TK_ALL) {
-				return this
-			}
-
-			// Parsing LIMIT x% (i.e x PERCENT) as a term leads to an error, since
-			// we try to build an exp.Mod expr. For that matter, we backtrack and instead
-			// consume the factor plus parse the percentage separately
-			index := p.index
-			expression = p.tryParseExpr(p.parseTerm, false)
-			if expression.IsA(KMod) {
-				p.retreat(index)
-				expression = p.parseFactor()
-			} else if expression == nil {
-				expression = p.parseFactor()
+				expression = VarExpr("ALL")
+			} else {
+				expression = p.parseTermOpts(false)
 			}
 		}
 		limitOptions := p.parseLimitOptions()
 
 		var offset *Expr
 		if p.match(TK_COMMA) {
-			offset = expression
-			expression = p.parseTerm()
-		} else {
-			offset = nil
+			if top {
+				p.raiseError("Unexpected comma after TOP", p.prev)
+			} else {
+				offset = expression
+				expression = p.parseTerm()
+			}
 		}
 
 		limitExp := p.expressionC(New(
@@ -366,6 +392,10 @@ func (p *Parser) parseLimit(this *Expr, top bool, skipLimitToken bool) *Expr {
 			"expressions", chunkCOptList(p.parseLimitBy()),
 		), comments)
 
+		if top && limitExp != nil {
+			limitExp.Meta()["top"] = true
+		}
+
 		return limitExp
 	}
 
@@ -375,7 +405,10 @@ func (p *Parser) parseLimit(this *Expr, top bool, skipLimitToken bool) *Expr {
 			direction = upperText(p.prev)
 		}
 
-		count := p.parseField(false, &p.s.FETCH_TOKENS, false)
+		var count *Expr
+		if !p.matchTextSeqNoAdvance("ROW") && !p.matchTextSeqNoAdvance("ROWS") {
+			count = p.parseField(false, &p.s.FETCH_TOKENS, false)
+		}
 
 		return p.expression(New(
 			KFetch,
@@ -395,7 +428,7 @@ func (p *Parser) parseOffset(this *Expr) *Expr {
 	}
 
 	count := p.parseTerm()
-	p.matchAny(TK_ROW, TK_ROWS)
+	p.matchTexts("ROW", "ROWS")
 
 	return p.expression(New(
 		KOffset,
@@ -510,6 +543,10 @@ func (p *Parser) parseLocks() []*Expr {
 
 // parse_set_operation (parser.py L5739).
 func (p *Parser) parseSetOperation(this *Expr, consumePipe bool) *Expr {
+	return p.parseSetOperationOpts(this, consumePipe, false)
+}
+
+func (p *Parser) parseSetOperationOpts(this *Expr, consumePipe, intersectOnly bool) *Expr {
 	start := p.index
 	_, sideToken, kindToken := p.parseJoinParts()
 
@@ -521,7 +558,7 @@ func (p *Parser) parseSetOperation(this *Expr, consumePipe bool) *Expr {
 		kind = kindToken.Text
 	}
 
-	if !p.matchSet(p.s.SET_OPERATIONS) {
+	if !p.matchSet(p.s.SET_OPERATIONS) || (intersectOnly && p.prev.Type != TK_INTERSECT) {
 		p.retreat(start)
 		return nil
 	}
@@ -584,6 +621,20 @@ func (p *Parser) parseSetOperation(this *Expr, consumePipe bool) *Expr {
 	if expression.IsA(KValues) {
 		expression = p.valuesToSelect(expression)
 	}
+	for _, operand := range []*Expr{this, expression} {
+		if operand.IsA(KSubquery) {
+			if vals := operand.Unnest(); vals.IsA(KValues) {
+				wrapper := vals.Parent()
+				wrapper.Set("this", p.valuesToSelect(vals))
+			}
+		}
+	}
+	if this.IsA(KAlias) && this.This().IsA(KSubquery) {
+		subquery := this.This()
+		subquery.Set("alias", New(KTableAlias, "this", this.Arg("alias")))
+		subquery.AddComments(this.PopComments(), false)
+		this = subquery
+	}
 
 	return p.expressionC(New(
 		operation,
@@ -599,24 +650,76 @@ func (p *Parser) parseSetOperation(this *Expr, consumePipe bool) *Expr {
 
 // _parse_set_operations (parser.py L5810).
 func (p *Parser) parseSetOperations(this *Expr) *Expr {
+	intersectBindsTighter := p.d.S.INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT
+	var lastSetop *Expr
+
 	for this != nil {
-		setop := p.parseSetOperation(this, false)
+		setop := p.parseSetOperationOpts(this, false, false)
 		if setop == nil {
 			break
+		}
+		lastSetop = setop
+		if setop.IsA(KIntersect) && setop.This().IsA(KUnion, KExcept) && !intersectBindsTighter {
+			setop.Set("this", setop.This().QuerySubquery(nil, false))
+		} else if !setop.IsA(KIntersect) && intersectBindsTighter {
+			operand := setop.Expression()
+			for {
+				inter := p.parseSetOperationOpts(operand, false, true)
+				if inter == nil {
+					break
+				}
+				lastSetop = inter
+				operand = inter
+			}
+			if operand != setop.Expression() {
+				setop.Set("expression", operand.QuerySubquery(nil, false))
+			}
 		}
 		this = setop
 	}
 
 	if this.IsA(KSetOperation) && p.s.MODIFIERS_ATTACHED_TO_SET_OP {
-		expression := this.Expression()
+		var expression *Expr
+		if lastSetop != nil {
+			expression = lastSetop.Expression()
+		}
 
 		if expression != nil {
-			// SET_OP_MODIFIERS is a Python set (unordered); iterate deterministically.
-			for _, arg := range p.s.SET_OP_MODIFIERS.Sorted() {
-				expr := expression.ArgE(arg)
-				if expr != nil {
-					this.Set(arg, expr.Pop())
+			// Match CPython hashseed=0 iteration order over Parser.SET_OP_MODIFIERS,
+			// then any dialect additions deterministically.
+			modOrder := []string{"sort", "distribute", "options", "offset", "cluster", "order", "limit", "for_"}
+			seenMods := make(map[string]bool, len(modOrder))
+			copyMod := func(arg string) {
+				val := expression.Arg(arg)
+				if val == nil {
+					return
 				}
+				if expr, ok := val.(*Expr); ok {
+					if expr == nil || (arg == "limit" && truthy(expr.MetaGet("top"))) {
+						return
+					}
+				} else if !truthy(val) {
+					return
+				}
+				expression.Set(arg, nil)
+				this.Set(arg, val)
+			}
+			for _, arg := range modOrder {
+				if p.s.SET_OP_MODIFIERS.Has(arg) {
+					seenMods[arg] = true
+					copyMod(arg)
+				}
+			}
+			for _, arg := range p.s.SET_OP_MODIFIERS.Sorted() {
+				if !seenMods[arg] {
+					copyMod(arg)
+				}
+			}
+		}
+
+		if p.curr.ok() {
+			if _, ok := p.s.QUERY_MODIFIER_PARSERS[p.curr.Type]; ok {
+				this = p.parseQueryModifiers(this)
 			}
 		}
 	}
